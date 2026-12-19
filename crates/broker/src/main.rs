@@ -2,8 +2,12 @@ use anyhow::Result;
 use clap::Parser;
 use mqtt_broker::cli::{Cli, Command, ServeArgs};
 use mqtt_broker::client::{PubOptions, SubOptions, run_pub, run_sub};
-use mqtt_broker::{Broker, BrokerConfig, TlsConfig, spawn_traffic_logger};
+use mqtt_broker::{
+    Broker, BrokerConfig, ReplayOptions, TlsConfig, run_replay, run_tui, spawn_recorder,
+    spawn_traffic_logger,
+};
 use std::net::SocketAddr;
+use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -43,16 +47,35 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Some(Command::Replay(args)) => {
+            let sent = run_replay(ReplayOptions {
+                file: args.file,
+                host: args.host,
+                port: args.port,
+                protocol: args.protocol,
+                speed: args.speed,
+                no_delay: args.no_delay,
+                repeat: args.repeat,
+                client_id: args.client_id,
+                username: args.username,
+                password: args.password,
+            })
+            .await?;
+            println!("Replayed {sent} message(s).");
+            Ok(())
+        }
     }
 }
 
 async fn run_serve(args: ServeArgs) -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .compact()
-        .init();
+    if !args.tui {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .compact()
+            .init();
+    }
 
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => Some(TlsConfig::from_pem_files(cert, key)?),
@@ -69,8 +92,35 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     };
 
     let broker = Broker::bind(config).await?;
-    let logger_handle = spawn_traffic_logger(&broker.event_bus());
+    let local_addr = broker.local_addr();
+    let is_tls = broker.is_tls();
+    let event_bus = broker.event_bus();
 
+    let recorder_handle = match args.record {
+        Some(path) => Some(spawn_recorder(&event_bus, path)?),
+        None => None,
+    };
+
+    if args.tui {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let broker_task = tokio::spawn(async move {
+            let _ = broker
+                .run(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let tui_res = run_tui(local_addr, is_tls, event_bus).await;
+        let _ = shutdown_tx.send(());
+        let _ = broker_task.await;
+        if let Some(h) = recorder_handle {
+            h.abort();
+        }
+        return tui_res;
+    }
+
+    let logger_handle = spawn_traffic_logger(&event_bus);
     broker
         .run(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -79,5 +129,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         .await?;
 
     logger_handle.abort();
+    if let Some(h) = recorder_handle {
+        h.abort();
+    }
     Ok(())
 }

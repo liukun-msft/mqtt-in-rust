@@ -19,6 +19,8 @@ pub enum Command {
     Pub(PubArgs),
     /// Subscribe to a topic filter and print incoming messages.
     Sub(SubArgs),
+    /// Replay a recorded JSONL traffic capture against an MQTT broker.
+    Replay(ReplayArgs),
 }
 
 #[derive(Debug, Args)]
@@ -50,6 +52,14 @@ pub struct ServeArgs {
     /// Path to PEM-encoded TLS server private key (requires --tls-cert).
     #[arg(long, requires = "tls_cert")]
     pub tls_key: Option<PathBuf>,
+
+    /// Launch interactive real-time TUI traffic inspector instead of stdout logs.
+    #[arg(long)]
+    pub tui: bool,
+
+    /// Record all published MQTT messages to a JSONL file for later replay.
+    #[arg(long)]
+    pub record: Option<PathBuf>,
 }
 
 impl Default for ServeArgs {
@@ -62,6 +72,8 @@ impl Default for ServeArgs {
             users: Vec::new(),
             tls_cert: None,
             tls_key: None,
+            tui: false,
+            record: None,
         }
     }
 }
@@ -150,6 +162,48 @@ pub struct SubArgs {
     /// Exit automatically after receiving N messages.
     #[arg(short = 'n', long)]
     pub count: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    /// Path to a recorded `.jsonl` capture file created by `serve --record`.
+    pub file: PathBuf,
+
+    /// Target broker hostname or IP.
+    #[arg(short = 'H', long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// Target broker TCP port.
+    #[arg(short, long, default_value_t = 1883)]
+    pub port: u16,
+
+    /// MQTT protocol version (`3.1.1` or `5`).
+    #[arg(long, default_value = "3.1.1", value_parser = parse_protocol)]
+    pub protocol: ProtocolVersion,
+
+    /// Playback speed multiplier (e.g. `2.0` replays twice as fast).
+    #[arg(long, default_value_t = 1.0)]
+    pub speed: f64,
+
+    /// Ignore recorded inter-message delays and publish immediately.
+    #[arg(long)]
+    pub no_delay: bool,
+
+    /// Loop playback continuously until Ctrl-C.
+    #[arg(long = "loop")]
+    pub repeat: bool,
+
+    /// Optional custom MQTT client ID.
+    #[arg(long)]
+    pub client_id: Option<String>,
+
+    /// Optional username for authentication.
+    #[arg(short = 'u', long)]
+    pub username: Option<String>,
+
+    /// Optional password for authentication.
+    #[arg(short = 'P', long)]
+    pub password: Option<String>,
 }
 
 fn parse_qos(s: &str) -> Result<QoS, String> {
