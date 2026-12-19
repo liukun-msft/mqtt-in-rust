@@ -1,0 +1,14 @@
+[package]
+name = "mqtt-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure Sans-IO MQTT 3.1.1 (and future 5.0) packet codec"
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

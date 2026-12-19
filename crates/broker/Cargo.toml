@@ -1,0 +1,28 @@
+[package]
+name = "broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight MQTT dev broker and CLI"
+
+[lib]
+name = "mqtt_broker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mqtt-in-rust"
+path = "src/main.rs"
+
+[dependencies]
+mqtt-codec.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+rumqttc.workspace = true
