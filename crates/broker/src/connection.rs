@@ -1,48 +1,51 @@
 use crate::events::DisconnectReason;
-use crate::router::{RouterCommand, RouterHandle};
+use crate::router::{DEFAULT_TOPIC_ALIAS_MAXIMUM, RouterCommand, RouterHandle};
 use bytes::BytesMut;
 use mqtt_codec::{
-    CodecConfig, CodecError, ConnAckPacket, ConnectReturnCode, Packet, Properties, PubCompPacket,
-    decode_packet, encode_packet,
+    CodecConfig, CodecError, ConnAckPacket, ConnectReturnCode, Packet, ProtocolVersion, ReasonCode,
+    decode_packet, decode_packet_v, encode_packet_v,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Configuration passed to each client connection handler.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ConnectionConfig {
     pub codec: CodecConfig,
     pub channel_capacity: usize,
     pub connect_timeout: Duration,
+    /// Optional username -> password map. Empty means anonymous access is allowed.
+    pub users: Arc<HashMap<String, String>>,
 }
 
-/// Runs a single MQTT client connection with independent read and write tasks.
-pub async fn handle_connection(
+/// Runs a single MQTT 3.1.1 / 5.0 client connection over any async stream (TCP or TLS).
+pub async fn handle_connection<S>(
     conn_id: u64,
-    stream: TcpStream,
+    stream: S,
     peer_addr: SocketAddr,
     router: RouterHandle,
     config: ConnectionConfig,
-) {
-    let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let mut read_buf = BytesMut::with_capacity(4096);
 
-    // Phase 1: Wait for the initial CONNECT packet within connect_timeout.
+    // Phase 1: Wait for the initial CONNECT packet (auto-negotiates 3.1.1 vs 5.0).
     let connect_pkt = match read_initial_connect(&mut reader, &mut read_buf, &config).await {
         Ok(pkt) => pkt,
         Err(InitialConnectError::UnsupportedVersion) => {
             let _ = write_single_packet(
                 &mut writer,
-                &Packet::ConnAck(ConnAckPacket {
-                    session_present: false,
-                    return_code: ConnectReturnCode::UnacceptableProtocolVersion,
-                    properties: Properties,
-                }),
+                &Packet::ConnAck(ConnAckPacket::from_return_code(
+                    false,
+                    ConnectReturnCode::UnacceptableProtocolVersion,
+                )),
+                ProtocolVersion::V311,
                 &config.codec,
             )
             .await;
@@ -55,15 +58,21 @@ pub async fn handle_connection(
         }
     };
 
+    let version = connect_pkt.protocol_version;
+
     // MQTT 3.1.1 §3.1.3.1: Empty ClientID is allowed ONLY when CleanSession == 1.
-    if connect_pkt.client_id.is_empty() && !connect_pkt.clean_session {
+    // MQTT 5.0 allows empty ClientID and assigns one via Assigned Client Identifier.
+    if version == ProtocolVersion::V311
+        && connect_pkt.client_id.is_empty()
+        && !connect_pkt.clean_session
+    {
         let _ = write_single_packet(
             &mut writer,
-            &Packet::ConnAck(ConnAckPacket {
-                session_present: false,
-                return_code: ConnectReturnCode::IdentifierRejected,
-                properties: Properties,
-            }),
+            &Packet::ConnAck(ConnAckPacket::from_return_code(
+                false,
+                ConnectReturnCode::IdentifierRejected,
+            )),
+            version,
             &config.codec,
         )
         .await;
@@ -71,12 +80,49 @@ pub async fn handle_connection(
         return;
     }
 
-    let client_id = if connect_pkt.client_id.is_empty() {
+    // Optional username/password authentication.
+    if !config.users.is_empty() {
+        let auth_ok = match (&connect_pkt.username, &connect_pkt.password) {
+            (Some(user), Some(pass)) => config
+                .users
+                .get(user)
+                .is_some_and(|expected| expected.as_bytes() == pass.as_ref()),
+            _ => false,
+        };
+        if !auth_ok {
+            let _ = write_single_packet(
+                &mut writer,
+                &Packet::ConnAck(ConnAckPacket::from_reason_code(
+                    false,
+                    ReasonCode::BadUserNameOrPassword,
+                )),
+                version,
+                &config.codec,
+            )
+            .await;
+            let _ = writer.shutdown().await;
+            return;
+        }
+    }
+
+    let assigned_client_id = connect_pkt.client_id.is_empty();
+    let client_id = if assigned_client_id {
         format!("auto-{conn_id}")
     } else {
         connect_pkt.client_id
     };
     let keep_alive = connect_pkt.keep_alive;
+
+    let session_expiry_interval = match version {
+        ProtocolVersion::V311 => {
+            if connect_pkt.clean_session {
+                0
+            } else {
+                u32::MAX
+            }
+        }
+        ProtocolVersion::V50 => connect_pkt.properties.session_expiry_interval.unwrap_or(0),
+    };
 
     let (out_tx, mut out_rx) = mpsc::channel::<Packet>(config.channel_capacity);
     let (kick_tx, mut kick_rx) = oneshot::channel::<()>();
@@ -86,9 +132,12 @@ pub async fn handle_connection(
         .send(RouterCommand::Connect {
             conn_id,
             client_id: client_id.clone(),
+            assigned_client_id,
             peer_addr,
+            protocol_version: version,
             clean_session: connect_pkt.clean_session,
             keep_alive,
+            session_expiry_interval,
             last_will: connect_pkt.last_will,
             tx: out_tx.clone(),
             kick_tx,
@@ -104,20 +153,35 @@ pub async fn handle_connection(
         return;
     };
 
-    if write_single_packet(&mut writer, &Packet::ConnAck(connack), &config.codec)
-        .await
-        .is_err()
+    if write_single_packet(
+        &mut writer,
+        &Packet::ConnAck(connack),
+        version,
+        &config.codec,
+    )
+    .await
+    .is_err()
     {
         let _ = router
             .send(RouterCommand::Disconnect {
                 conn_id,
                 client_id,
                 graceful: false,
+                trigger_will: true,
+                session_expiry_override: None,
                 reason: DisconnectReason::IoError("failed to write CONNACK".into()),
             })
             .await;
         return;
     }
+
+    // Notify Router that CONNACK is on the wire so persistent session messages can flush now.
+    let _ = router
+        .send(RouterCommand::ConnectionReady {
+            conn_id,
+            client_id: client_id.clone(),
+        })
+        .await;
 
     // Spawn independent Write Task.
     let kicked_notify = Arc::new(Notify::new());
@@ -137,12 +201,11 @@ pub async fn handle_connection(
                         break;
                     };
                     write_buf.clear();
-                    if encode_packet(&pkt, &mut write_buf, &codec_cfg).is_err() {
+                    if encode_packet_v(&pkt, version, &mut write_buf, &codec_cfg).is_err() {
                         break;
                     }
-                    // Drain any additional immediately queued packets to batch syscalls.
                     while let Ok(next_pkt) = out_rx.try_recv() {
-                        if encode_packet(&next_pkt, &mut write_buf, &codec_cfg).is_err() {
+                        if encode_packet_v(&next_pkt, version, &mut write_buf, &codec_cfg).is_err() {
                             break;
                         }
                         if write_buf.len() >= 64 * 1024 {
@@ -158,31 +221,53 @@ pub async fn handle_connection(
         let _ = writer.shutdown().await;
     });
 
-    // Run Read Task with 1.5x KeepAlive timeout (MQTT 3.1.1 §3.1.2.10).
+    // Run Read Task with 1.5x KeepAlive timeout (MQTT §3.1.2.10).
     let idle_timeout = if keep_alive > 0 {
         Some(Duration::from_millis(u64::from(keep_alive) * 1500))
     } else {
         None
     };
 
+    let mut topic_aliases: HashMap<u16, String> = HashMap::new();
     let mut graceful = false;
+    let mut trigger_will = true;
+    let mut session_expiry_override = None;
     let mut kicked = false;
     let mut reason = DisconnectReason::Graceful;
 
     'read_loop: loop {
-        // First drain any complete packets already buffered (e.g., pipelined after CONNECT).
         loop {
-            match decode_packet(&mut read_buf, &config.codec) {
+            match decode_packet_v(&mut read_buf, version, &config.codec) {
                 Ok(Some(packet)) => {
-                    match dispatch_packet(packet, conn_id, &client_id, &router, &out_tx).await {
+                    match dispatch_packet(
+                        packet,
+                        version,
+                        conn_id,
+                        &client_id,
+                        &router,
+                        &out_tx,
+                        &mut topic_aliases,
+                    )
+                    .await
+                    {
                         DispatchAction::Continue => {}
-                        DispatchAction::GracefulDisconnect => {
+                        DispatchAction::GracefulDisconnect {
+                            with_will,
+                            session_expiry,
+                        } => {
                             graceful = true;
-                            reason = DisconnectReason::Graceful;
+                            trigger_will = with_will;
+                            session_expiry_override = session_expiry;
+                            reason = if with_will {
+                                DisconnectReason::GracefulWithWill
+                            } else {
+                                DisconnectReason::Graceful
+                            };
                             break 'read_loop;
                         }
                         DispatchAction::Disconnect(r) => {
                             graceful = false;
+                            trigger_will = true;
                             reason = r;
                             break 'read_loop;
                         }
@@ -191,6 +276,7 @@ pub async fn handle_connection(
                 Ok(None) => break,
                 Err(err) => {
                     graceful = false;
+                    trigger_will = true;
                     reason = DisconnectReason::ProtocolError(err.to_string());
                     break 'read_loop;
                 }
@@ -209,24 +295,26 @@ pub async fn handle_connection(
         match read_result {
             ReadOutcome::Bytes(0) => {
                 graceful = false;
+                trigger_will = true;
                 reason = DisconnectReason::IoError("peer closed connection".into());
                 break 'read_loop;
             }
             ReadOutcome::Bytes(_) => {}
             ReadOutcome::Timeout => {
                 graceful = false;
+                trigger_will = true;
                 reason = DisconnectReason::KeepAliveTimeout;
                 break 'read_loop;
             }
             ReadOutcome::IoError(err) => {
                 graceful = false;
+                trigger_will = true;
                 reason = DisconnectReason::IoError(err.to_string());
                 break 'read_loop;
             }
         }
     }
 
-    // Close writer channel and wait briefly / abort writer so socket closes cleanly.
     drop(out_tx);
     if !kicked {
         let _ = router
@@ -234,6 +322,8 @@ pub async fn handle_connection(
                 conn_id,
                 client_id,
                 graceful,
+                trigger_will,
+                session_expiry_override,
                 reason,
             })
             .await;
@@ -248,25 +338,48 @@ pub async fn handle_connection(
 
 enum DispatchAction {
     Continue,
-    GracefulDisconnect,
+    GracefulDisconnect {
+        with_will: bool,
+        session_expiry: Option<u32>,
+    },
     Disconnect(DisconnectReason),
 }
 
 async fn dispatch_packet(
     packet: Packet,
+    version: ProtocolVersion,
     conn_id: u64,
     client_id: &str,
     router: &RouterHandle,
     out_tx: &mpsc::Sender<Packet>,
+    topic_aliases: &mut HashMap<u16, String>,
 ) -> DispatchAction {
     match packet {
-        Packet::Connect(_) => {
-            // MQTT 3.1.1 [MQTT-3.1.0-2]: Second CONNECT is a protocol violation.
-            DispatchAction::Disconnect(DisconnectReason::ProtocolError(
-                "duplicate CONNECT packet".into(),
-            ))
-        }
-        Packet::Publish(p) => {
+        Packet::Connect(_) => DispatchAction::Disconnect(DisconnectReason::ProtocolError(
+            "duplicate CONNECT packet".into(),
+        )),
+        Packet::Publish(mut p) => {
+            // MQTT 5.0 Topic Alias resolution (§3.3.2.3.4).
+            if version == ProtocolVersion::V50
+                && let Some(alias) = p.properties.topic_alias
+            {
+                if alias == 0 || alias > DEFAULT_TOPIC_ALIAS_MAXIMUM {
+                    return DispatchAction::Disconnect(DisconnectReason::ProtocolError(format!(
+                        "topic alias {alias} exceeds maximum {DEFAULT_TOPIC_ALIAS_MAXIMUM}"
+                    )));
+                }
+                if p.topic.is_empty() {
+                    let Some(mapped) = topic_aliases.get(&alias) else {
+                        return DispatchAction::Disconnect(DisconnectReason::ProtocolError(
+                            format!("unknown topic alias {alias}"),
+                        ));
+                    };
+                    p.topic = mapped.clone();
+                } else {
+                    topic_aliases.insert(alias, p.topic.clone());
+                }
+            }
+
             if router
                 .send(RouterCommand::Publish {
                     conn_id,
@@ -282,20 +395,45 @@ async fn dispatch_packet(
             }
             DispatchAction::Continue
         }
-        Packet::PubAck(_) | Packet::PubRec(_) | Packet::PubComp(_) => DispatchAction::Continue,
+        Packet::PubAck(p) => {
+            let _ = router
+                .send(RouterCommand::PubAck {
+                    conn_id,
+                    client_id: client_id.to_owned(),
+                    packet_id: p.packet_id,
+                })
+                .await;
+            DispatchAction::Continue
+        }
+        Packet::PubRec(p) => {
+            let _ = router
+                .send(RouterCommand::PubRec {
+                    conn_id,
+                    client_id: client_id.to_owned(),
+                    packet_id: p.packet_id,
+                })
+                .await;
+            DispatchAction::Continue
+        }
         Packet::PubRel(p) => {
-            match out_tx.try_send(Packet::PubComp(PubCompPacket {
-                packet_id: p.packet_id,
-                properties: Properties,
-            })) {
-                Ok(()) => DispatchAction::Continue,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    DispatchAction::Disconnect(DisconnectReason::SlowConsumer)
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    DispatchAction::Disconnect(DisconnectReason::IoError("writer closed".into()))
-                }
-            }
+            let _ = router
+                .send(RouterCommand::PubRel {
+                    conn_id,
+                    client_id: client_id.to_owned(),
+                    packet_id: p.packet_id,
+                })
+                .await;
+            DispatchAction::Continue
+        }
+        Packet::PubComp(p) => {
+            let _ = router
+                .send(RouterCommand::PubComp {
+                    conn_id,
+                    client_id: client_id.to_owned(),
+                    packet_id: p.packet_id,
+                })
+                .await;
+            DispatchAction::Continue
         }
         Packet::Subscribe(s) => {
             if router
@@ -338,7 +476,14 @@ async fn dispatch_packet(
                 DispatchAction::Disconnect(DisconnectReason::IoError("writer closed".into()))
             }
         },
-        Packet::Disconnect(_) => DispatchAction::GracefulDisconnect,
+        Packet::Disconnect(d) => DispatchAction::GracefulDisconnect {
+            with_will: version == ProtocolVersion::V50
+                && d.reason_code == ReasonCode::DisconnectWithWillMessage,
+            session_expiry: d.properties.session_expiry_interval,
+        },
+        Packet::Auth(_) => DispatchAction::Disconnect(DisconnectReason::ProtocolError(
+            "enhanced authentication not configured".into(),
+        )),
         Packet::ConnAck(_) | Packet::SubAck(_) | Packet::UnsubAck(_) | Packet::PingResp => {
             DispatchAction::Disconnect(DisconnectReason::ProtocolError(format!(
                 "unexpected server-to-client packet {:?}",
@@ -353,15 +498,15 @@ enum InitialConnectError {
     ClosedOrInvalid,
 }
 
-async fn read_initial_connect(
-    reader: &mut tokio::net::tcp::OwnedReadHalf,
+async fn read_initial_connect<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut BytesMut,
     config: &ConnectionConfig,
 ) -> Result<mqtt_codec::ConnectPacket, InitialConnectError> {
     let fut = async {
         loop {
             match decode_packet(buf, &config.codec) {
-                Ok(Some(Packet::Connect(c))) => return Ok(c),
+                Ok(Some(Packet::Connect(c))) => return Ok(*c),
                 Ok(Some(_)) => return Err(InitialConnectError::ClosedOrInvalid),
                 Ok(None) => {
                     let n = reader
@@ -391,8 +536,8 @@ enum ReadOutcome {
     IoError(std::io::Error),
 }
 
-async fn read_with_optional_timeout(
-    reader: &mut tokio::net::tcp::OwnedReadHalf,
+async fn read_with_optional_timeout<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut BytesMut,
     timeout: Option<Duration>,
 ) -> ReadOutcome {
@@ -409,13 +554,14 @@ async fn read_with_optional_timeout(
     }
 }
 
-async fn write_single_packet(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+async fn write_single_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     packet: &Packet,
+    version: ProtocolVersion,
     config: &CodecConfig,
 ) -> Result<(), std::io::Error> {
     let mut buf = BytesMut::with_capacity(64);
-    encode_packet(packet, &mut buf, config)
+    encode_packet_v(packet, version, &mut buf, config)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     writer.write_all(&buf).await
 }

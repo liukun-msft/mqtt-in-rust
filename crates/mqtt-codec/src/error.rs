@@ -7,7 +7,7 @@ pub enum CodecError {
     #[error("packet size {size} exceeds maximum allowed {max} bytes")]
     PacketTooLarge { size: usize, max: usize },
 
-    #[error("malformed variable-length remaining length field")]
+    #[error("malformed variable-length integer field")]
     MalformedRemainingLength,
 
     #[error("invalid MQTT packet type: {0}")]
@@ -36,6 +36,21 @@ pub enum CodecError {
 
     #[error("invalid SUBACK return code: 0x{0:02x}")]
     InvalidSubAckReturnCode(u8),
+
+    #[error("invalid MQTT 5.0 reason code: 0x{0:02x}")]
+    InvalidReasonCode(u8),
+
+    #[error("invalid MQTT 5.0 subscription options byte: 0x{0:02x}")]
+    InvalidSubscriptionOptions(u8),
+
+    #[error("invalid MQTT 5.0 property identifier: 0x{0:02x}")]
+    InvalidPropertyId(u32),
+
+    #[error("duplicate MQTT 5.0 property identifier: 0x{0:02x}")]
+    DuplicateProperty(u32),
+
+    #[error("invalid MQTT 5.0 property value for identifier 0x{id:02x}")]
+    InvalidPropertyValue { id: u32 },
 
     #[error("invalid UTF-8 string (invalid encoding or contains NUL character)")]
     InvalidUtf8,

@@ -2,8 +2,9 @@ use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use mqtt_codec::{
     CodecConfig, ConnectPacket, ConnectReturnCode, DisconnectPacket, Packet, Properties,
-    ProtocolVersion, PubAckPacket, PublishPacket, QoS, SubAckCode, SubscribeFilter,
-    SubscribePacket, decode_packet, encode_packet, validate_topic_filter, validate_topic_name,
+    ProtocolVersion, PubAckPacket, PubCompPacket, PubRecPacket, PubRelPacket, PublishPacket, QoS,
+    ReasonCode, SubscribeFilter, SubscribePacket, decode_packet_v, encode_packet_v,
+    validate_topic_filter, validate_topic_name,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,11 +15,14 @@ use tokio::net::TcpStream;
 pub struct PubOptions {
     pub host: String,
     pub port: u16,
+    pub protocol: ProtocolVersion,
     pub topic: String,
     pub message: String,
     pub qos: QoS,
     pub retain: bool,
     pub client_id: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
 /// Options for the built-in `sub` command.
@@ -26,9 +30,12 @@ pub struct PubOptions {
 pub struct SubOptions {
     pub host: String,
     pub port: u16,
+    pub protocol: ProtocolVersion,
     pub topic: String,
     pub qos: QoS,
     pub client_id: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
     pub keep_alive: u16,
     pub count: Option<usize>,
 }
@@ -41,9 +48,14 @@ fn default_client_id(prefix: &str) -> String {
     format!("mqtt-in-rust-{prefix}-{}-{nanos}", std::process::id())
 }
 
-async fn send_packet(stream: &mut TcpStream, packet: &Packet, config: &CodecConfig) -> Result<()> {
+async fn send_packet(
+    stream: &mut TcpStream,
+    packet: &Packet,
+    version: ProtocolVersion,
+    config: &CodecConfig,
+) -> Result<()> {
     let mut buf = BytesMut::with_capacity(128);
-    encode_packet(packet, &mut buf, config)?;
+    encode_packet_v(packet, version, &mut buf, config)?;
     stream.write_all(&buf).await?;
     Ok(())
 }
@@ -51,10 +63,11 @@ async fn send_packet(stream: &mut TcpStream, packet: &Packet, config: &CodecConf
 async fn recv_packet(
     stream: &mut TcpStream,
     buf: &mut BytesMut,
+    version: ProtocolVersion,
     config: &CodecConfig,
 ) -> Result<Packet> {
     loop {
-        if let Some(pkt) = decode_packet(buf, config)? {
+        if let Some(pkt) = decode_packet_v(buf, version, config)? {
             return Ok(pkt);
         }
         let n = stream.read_buf(buf).await?;
@@ -64,14 +77,21 @@ async fn recv_packet(
     }
 }
 
-async fn connect_client(
-    host: &str,
+struct ConnectParams<'a> {
+    host: &'a str,
     port: u16,
+    version: ProtocolVersion,
     client_id: String,
+    username: Option<String>,
+    password: Option<String>,
     keep_alive: u16,
+}
+
+async fn connect_client(
+    params: ConnectParams<'_>,
     config: &CodecConfig,
 ) -> Result<(TcpStream, BytesMut)> {
-    let addr = format!("{host}:{port}");
+    let addr = format!("{}:{}", params.host, params.port);
     let mut stream = TcpStream::connect(&addr)
         .await
         .with_context(|| format!("failed to connect to broker at {addr}"))?;
@@ -79,24 +99,34 @@ async fn connect_client(
 
     send_packet(
         &mut stream,
-        &Packet::Connect(ConnectPacket {
-            protocol_version: ProtocolVersion::V311,
+        &Packet::Connect(Box::new(ConnectPacket {
+            protocol_version: params.version,
             clean_session: true,
-            keep_alive,
-            client_id,
+            keep_alive: params.keep_alive,
+            client_id: params.client_id,
             last_will: None,
-            username: None,
-            password: None,
-            properties: Properties,
-        }),
+            username: params.username,
+            password: params.password.map(|p| Bytes::from(p.into_bytes())),
+            properties: Properties::default(),
+        })),
+        params.version,
         config,
     )
     .await?;
 
     let mut buf = BytesMut::with_capacity(4096);
-    match recv_packet(&mut stream, &mut buf, config).await? {
-        Packet::ConnAck(ack) if ack.return_code == ConnectReturnCode::Accepted => Ok((stream, buf)),
-        Packet::ConnAck(ack) => bail!("broker rejected CONNECT: {:?}", ack.return_code),
+    match recv_packet(&mut stream, &mut buf, params.version, config).await? {
+        Packet::ConnAck(ack) => {
+            let ok = match params.version {
+                ProtocolVersion::V311 => ack.return_code == ConnectReturnCode::Accepted,
+                ProtocolVersion::V50 => ack.reason_code == ReasonCode::Success,
+            };
+            if ok {
+                Ok((stream, buf))
+            } else {
+                bail!("broker rejected CONNECT: {:?}", ack.reason_code);
+            }
+        }
         other => bail!("expected CONNACK, got {:?}", other.packet_type()),
     }
 }
@@ -106,9 +136,21 @@ pub async fn run_pub(opts: PubOptions) -> Result<()> {
     validate_topic_name(&opts.topic)?;
     let config = CodecConfig::default();
     let client_id = opts.client_id.unwrap_or_else(|| default_client_id("pub"));
+    let version = opts.protocol;
 
-    let (mut stream, mut buf) =
-        connect_client(&opts.host, opts.port, client_id, 30, &config).await?;
+    let (mut stream, mut buf) = connect_client(
+        ConnectParams {
+            host: &opts.host,
+            port: opts.port,
+            version,
+            client_id,
+            username: opts.username,
+            password: opts.password,
+            keep_alive: 30,
+        },
+        &config,
+    )
+    .await?;
 
     let packet_id = if opts.qos == QoS::AtMostOnce {
         None
@@ -125,28 +167,62 @@ pub async fn run_pub(opts: PubOptions) -> Result<()> {
             topic: opts.topic.clone(),
             packet_id,
             payload: Bytes::from(opts.message.into_bytes()),
-            properties: Properties,
+            properties: Properties::default(),
         }),
+        version,
         &config,
     )
     .await?;
 
-    if opts.qos == QoS::AtLeastOnce {
-        match tokio::time::timeout(
-            Duration::from_secs(5),
-            recv_packet(&mut stream, &mut buf, &config),
-        )
-        .await
-        .context("timed out waiting for PUBACK")??
-        {
-            Packet::PubAck(ack) if ack.packet_id == 1 => {}
-            other => bail!("expected PUBACK(1), got {:?}", other.packet_type()),
+    match opts.qos {
+        QoS::AtMostOnce => {}
+        QoS::AtLeastOnce => {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                recv_packet(&mut stream, &mut buf, version, &config),
+            )
+            .await
+            .context("timed out waiting for PUBACK")??
+            {
+                Packet::PubAck(ack) if ack.packet_id == 1 => {}
+                other => bail!("expected PUBACK(1), got {:?}", other.packet_type()),
+            }
+        }
+        QoS::ExactlyOnce => {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                recv_packet(&mut stream, &mut buf, version, &config),
+            )
+            .await
+            .context("timed out waiting for PUBREC")??
+            {
+                Packet::PubRec(rec) if rec.packet_id == 1 => {}
+                other => bail!("expected PUBREC(1), got {:?}", other.packet_type()),
+            }
+            send_packet(
+                &mut stream,
+                &Packet::PubRel(PubRelPacket::new(1)),
+                version,
+                &config,
+            )
+            .await?;
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                recv_packet(&mut stream, &mut buf, version, &config),
+            )
+            .await
+            .context("timed out waiting for PUBCOMP")??
+            {
+                Packet::PubComp(comp) if comp.packet_id == 1 => {}
+                other => bail!("expected PUBCOMP(1), got {:?}", other.packet_type()),
+            }
         }
     }
 
     send_packet(
         &mut stream,
         &Packet::Disconnect(DisconnectPacket::default()),
+        version,
         &config,
     )
     .await?;
@@ -159,48 +235,50 @@ pub async fn run_sub(opts: SubOptions) -> Result<()> {
     validate_topic_filter(&opts.topic)?;
     let config = CodecConfig::default();
     let client_id = opts.client_id.unwrap_or_else(|| default_client_id("sub"));
+    let version = opts.protocol;
 
-    let (mut stream, mut buf) =
-        connect_client(&opts.host, opts.port, client_id, opts.keep_alive, &config).await?;
+    let (mut stream, mut buf) = connect_client(
+        ConnectParams {
+            host: &opts.host,
+            port: opts.port,
+            version,
+            client_id,
+            username: opts.username,
+            password: opts.password,
+            keep_alive: opts.keep_alive,
+        },
+        &config,
+    )
+    .await?;
 
     send_packet(
         &mut stream,
         &Packet::Subscribe(SubscribePacket {
             packet_id: 1,
-            filters: vec![SubscribeFilter {
-                filter: opts.topic.clone(),
-                qos: opts.qos,
-            }],
-            properties: Properties,
+            filters: vec![SubscribeFilter::new(opts.topic.clone(), opts.qos)],
+            properties: Properties::default(),
         }),
+        version,
         &config,
     )
     .await?;
 
-    // Wait for SUBACK (handle any packets cleanly).
+    let mut received: usize = 0;
+
+    // Wait for SUBACK.
     loop {
-        match recv_packet(&mut stream, &mut buf, &config).await? {
+        match recv_packet(&mut stream, &mut buf, version, &config).await? {
             Packet::SubAck(ack) if ack.packet_id == 1 => {
-                if ack.return_codes.first() == Some(&SubAckCode::Failure) {
-                    bail!("subscription to {:?} rejected by broker", opts.topic);
+                if let Some(&code) = ack.return_codes.first()
+                    && (code as u8) >= 0x80
+                {
+                    bail!("subscription to {:?} rejected: {:?}", opts.topic, code);
                 }
                 break;
             }
             Packet::Publish(p) => {
-                print_received(&p);
-                if p.qos == QoS::AtLeastOnce
-                    && let Some(pid) = p.packet_id
-                {
-                    send_packet(
-                        &mut stream,
-                        &Packet::PubAck(PubAckPacket {
-                            packet_id: pid,
-                            properties: Properties,
-                        }),
-                        &config,
-                    )
-                    .await?;
-                }
+                handle_inbound_publish(&mut stream, &p, version, &config).await?;
+                received += 1;
             }
             _ => {}
         }
@@ -212,9 +290,7 @@ pub async fn run_sub(opts: SubOptions) -> Result<()> {
         Duration::from_secs(3600)
     };
     let mut ping_timer = tokio::time::interval(ping_interval);
-    ping_timer.tick().await; // consume immediate first tick
-
-    let mut received: usize = 0;
+    ping_timer.tick().await;
 
     loop {
         if let Some(limit) = opts.count
@@ -228,26 +304,22 @@ pub async fn run_sub(opts: SubOptions) -> Result<()> {
                 break;
             }
             _ = ping_timer.tick(), if opts.keep_alive > 0 => {
-                send_packet(&mut stream, &Packet::PingReq, &config).await?;
+                send_packet(&mut stream, &Packet::PingReq, version, &config).await?;
             }
-            pkt_res = recv_packet(&mut stream, &mut buf, &config) => {
+            pkt_res = recv_packet(&mut stream, &mut buf, version, &config) => {
                 match pkt_res? {
                     Packet::Publish(p) => {
-                        print_received(&p);
+                        handle_inbound_publish(&mut stream, &p, version, &config).await?;
                         received += 1;
-                        if p.qos == QoS::AtLeastOnce
-                            && let Some(pid) = p.packet_id
-                        {
-                            send_packet(
-                                &mut stream,
-                                &Packet::PubAck(PubAckPacket {
-                                    packet_id: pid,
-                                    properties: Properties,
-                                }),
-                                &config,
-                            )
-                            .await?;
-                        }
+                    }
+                    Packet::PubRel(rel) => {
+                        send_packet(
+                            &mut stream,
+                            &Packet::PubComp(PubCompPacket::new(rel.packet_id)),
+                            version,
+                            &config,
+                        )
+                        .await?;
                     }
                     Packet::PingResp => {}
                     other => {
@@ -261,10 +333,42 @@ pub async fn run_sub(opts: SubOptions) -> Result<()> {
     let _ = send_packet(
         &mut stream,
         &Packet::Disconnect(DisconnectPacket::default()),
+        version,
         &config,
     )
     .await;
     let _ = stream.shutdown().await;
+    Ok(())
+}
+
+async fn handle_inbound_publish(
+    stream: &mut TcpStream,
+    p: &PublishPacket,
+    version: ProtocolVersion,
+    config: &CodecConfig,
+) -> Result<()> {
+    print_received(p);
+    match (p.qos, p.packet_id) {
+        (QoS::AtLeastOnce, Some(pid)) => {
+            send_packet(
+                stream,
+                &Packet::PubAck(PubAckPacket::new(pid)),
+                version,
+                config,
+            )
+            .await?;
+        }
+        (QoS::ExactlyOnce, Some(pid)) => {
+            send_packet(
+                stream,
+                &Packet::PubRec(PubRecPacket::new(pid)),
+                version,
+                config,
+            )
+            .await?;
+        }
+        _ => {}
+    }
     Ok(())
 }
 

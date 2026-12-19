@@ -505,7 +505,7 @@ async fn keep_alive_pingresp_and_timeout_disconnect() {
     let cfg = CodecConfig::default();
     let mut out = BytesMut::new();
     encode_packet(
-        &Packet::Connect(ConnectPacket {
+        &Packet::Connect(Box::new(ConnectPacket {
             protocol_version: ProtocolVersion::V311,
             clean_session: true,
             keep_alive: 1,
@@ -515,12 +515,12 @@ async fn keep_alive_pingresp_and_timeout_disconnect() {
                 message: Bytes::from_static(b"timed-out"),
                 qos: CodecQoS::AtMostOnce,
                 retain: false,
-                properties: Properties,
+                properties: Properties::default(),
             }),
             username: None,
             password: None,
-            properties: Properties,
-        }),
+            properties: Properties::default(),
+        })),
         &mut out,
         &cfg,
     )
@@ -576,9 +576,12 @@ async fn builtin_pub_and_sub_roundtrip() {
     let sub_task = tokio::spawn(run_sub(SubOptions {
         host: "127.0.0.1".into(),
         port,
+        protocol: ProtocolVersion::V311,
         topic: "cli/+/hello".into(),
         qos: CodecQoS::AtLeastOnce,
         client_id: Some("cli-sub-test".into()),
+        username: None,
+        password: None,
         keep_alive: 10,
         count: Some(1),
     }));
@@ -599,11 +602,14 @@ async fn builtin_pub_and_sub_roundtrip() {
     run_pub(PubOptions {
         host: "127.0.0.1".into(),
         port,
+        protocol: ProtocolVersion::V311,
         topic: "cli/v1/hello".into(),
         message: "world".into(),
         qos: CodecQoS::AtLeastOnce,
         retain: false,
         client_id: Some("cli-pub-test".into()),
+        username: None,
+        password: None,
     })
     .await
     .expect("built-in pub should succeed");
@@ -676,12 +682,12 @@ async fn protocol_version_and_empty_client_id_handling() {
     let broker = TestBroker::start().await;
     let cfg = CodecConfig::default();
 
-    // 1. Unsupported protocol version (level 5) -> CONNACK 0x01 UnacceptableProtocolVersion
+    // 1. Unsupported protocol version (level 6) -> CONNACK 0x01 UnacceptableProtocolVersion
     let mut s1 = TcpStream::connect(broker.addr).await.unwrap();
-    let v5_connect = [
-        0x10u8, 0x0c, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x05, 0x02, 0x00, 0x3c, 0x00, 0x00,
+    let v6_connect = [
+        0x10u8, 0x0c, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x06, 0x02, 0x00, 0x3c, 0x00, 0x00,
     ];
-    s1.write_all(&v5_connect).await.unwrap();
+    s1.write_all(&v6_connect).await.unwrap();
     let mut buf1 = BytesMut::with_capacity(32);
     let _ = s1.read_buf(&mut buf1).await.unwrap();
     match decode_packet(&mut buf1, &cfg).unwrap() {
@@ -699,7 +705,7 @@ async fn protocol_version_and_empty_client_id_handling() {
     let mut s2 = TcpStream::connect(broker.addr).await.unwrap();
     let mut out2 = BytesMut::new();
     encode_packet(
-        &Packet::Connect(ConnectPacket {
+        &Packet::Connect(Box::new(ConnectPacket {
             protocol_version: ProtocolVersion::V311,
             clean_session: false,
             keep_alive: 30,
@@ -707,8 +713,8 @@ async fn protocol_version_and_empty_client_id_handling() {
             last_will: None,
             username: None,
             password: None,
-            properties: Properties,
-        }),
+            properties: Properties::default(),
+        })),
         &mut out2,
         &cfg,
     )
@@ -730,7 +736,7 @@ async fn protocol_version_and_empty_client_id_handling() {
     let mut s3 = TcpStream::connect(broker.addr).await.unwrap();
     let mut out3 = BytesMut::new();
     encode_packet(
-        &Packet::Connect(ConnectPacket {
+        &Packet::Connect(Box::new(ConnectPacket {
             protocol_version: ProtocolVersion::V311,
             clean_session: true,
             keep_alive: 30,
@@ -738,8 +744,8 @@ async fn protocol_version_and_empty_client_id_handling() {
             last_will: None,
             username: None,
             password: None,
-            properties: Properties,
-        }),
+            properties: Properties::default(),
+        })),
         &mut out3,
         &cfg,
     )

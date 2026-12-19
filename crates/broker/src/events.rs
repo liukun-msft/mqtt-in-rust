@@ -1,15 +1,17 @@
-use mqtt_codec::QoS;
+use bytes::Bytes;
+use mqtt_codec::{ProtocolVersion, QoS};
 use std::fmt;
 use std::net::SocketAddr;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
-const DEFAULT_EVENT_BUS_CAPACITY: usize = 1024;
+const DEFAULT_EVENT_BUS_CAPACITY: usize = 2048;
 
 /// Reason a client session ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisconnectReason {
     Graceful,
+    GracefulWithWill,
     DuplicateClientId,
     KeepAliveTimeout,
     SlowConsumer,
@@ -21,6 +23,7 @@ impl fmt::Display for DisconnectReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Graceful => write!(f, "graceful"),
+            Self::GracefulWithWill => write!(f, "graceful (with will)"),
             Self::DuplicateClientId => write!(f, "taken over by duplicate client_id"),
             Self::KeepAliveTimeout => write!(f, "keep-alive timeout"),
             Self::SlowConsumer => write!(f, "slow consumer queue full"),
@@ -32,22 +35,29 @@ impl fmt::Display for DisconnectReason {
 
 /// Observable broker lifecycle and traffic events.
 ///
-/// Decouples the core Router from console logging (Phase 1) and the TUI (Phase 3).
+/// Decouples the core Router from console logging (Phase 1), recording, and the TUI (Phase 3).
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
     BrokerStarted {
         addr: SocketAddr,
+        tls: bool,
     },
     ClientConnected {
         client_id: String,
         peer_addr: SocketAddr,
+        protocol_version: ProtocolVersion,
         clean_session: bool,
+        session_present: bool,
         keep_alive: u16,
     },
     ClientDisconnected {
         client_id: String,
         peer_addr: SocketAddr,
         reason: DisconnectReason,
+        session_persisted: bool,
+    },
+    SessionExpired {
+        client_id: String,
     },
     ClientSubscribed {
         client_id: String,
@@ -62,7 +72,7 @@ pub enum BrokerEvent {
         topic: String,
         qos: QoS,
         retain: bool,
-        payload_len: usize,
+        payload: Bytes,
         matched_subscribers: usize,
     },
     WillTriggered {
@@ -123,20 +133,25 @@ pub fn spawn_traffic_logger(event_bus: &EventBus) -> tokio::task::JoinHandle<()>
 
 fn log_event(event: &BrokerEvent) {
     match event {
-        BrokerEvent::BrokerStarted { addr } => {
-            info!(%addr, "MQTT 3.1.1 broker listening");
+        BrokerEvent::BrokerStarted { addr, tls } => {
+            let transport = if *tls { "TLS" } else { "TCP" };
+            info!(%addr, transport, "MQTT 3.1.1 & 5.0 broker listening");
         }
         BrokerEvent::ClientConnected {
             client_id,
             peer_addr,
+            protocol_version,
             clean_session,
+            session_present,
             keep_alive,
         } => {
             info!(
                 event = "CONNECT",
                 client_id,
                 peer = %peer_addr,
+                proto = %protocol_version,
                 clean_session,
+                session_present,
                 keep_alive_s = keep_alive,
                 "client connected"
             );
@@ -145,13 +160,21 @@ fn log_event(event: &BrokerEvent) {
             client_id,
             peer_addr,
             reason,
+            session_persisted,
         } => {
             info!(
                 event = "DISCONNECT",
                 client_id,
                 peer = %peer_addr,
                 reason = %reason,
+                session_persisted,
                 "client disconnected"
+            );
+        }
+        BrokerEvent::SessionExpired { client_id } => {
+            info!(
+                event = "SESSION_EXPIRED",
+                client_id, "persistent session expired"
             );
         }
         BrokerEvent::ClientSubscribed { client_id, filters } => {
@@ -179,7 +202,7 @@ fn log_event(event: &BrokerEvent) {
             topic,
             qos,
             retain,
-            payload_len,
+            payload,
             matched_subscribers,
         } => {
             info!(
@@ -188,7 +211,7 @@ fn log_event(event: &BrokerEvent) {
                 topic,
                 qos = qos.as_u8(),
                 retain,
-                bytes = payload_len,
+                bytes = payload.len(),
                 matched = matched_subscribers,
                 "message routed"
             );

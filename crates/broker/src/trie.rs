@@ -1,10 +1,77 @@
-use mqtt_codec::{QoS, is_sys_topic};
+use mqtt_codec::{QoS, is_sys_topic, parse_shared_filter};
 use std::collections::HashMap;
+
+/// Per-subscription metadata stored in the `TopicTrie`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionEntry {
+    pub qos: QoS,
+    pub no_local: bool,
+    pub retain_as_published: bool,
+    pub subscription_id: Option<u32>,
+}
+
+impl SubscriptionEntry {
+    #[must_use]
+    pub const fn new(qos: QoS) -> Self {
+        Self {
+            qos,
+            no_local: false,
+            retain_as_published: false,
+            subscription_id: None,
+        }
+    }
+}
+
+/// Aggregated match metadata for a single client on a published topic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedSub {
+    pub qos: QoS,
+    pub no_local: bool,
+    pub retain_as_published: bool,
+    pub subscription_ids: Vec<u32>,
+}
+
+impl MatchedSub {
+    fn from_entry(entry: SubscriptionEntry) -> Self {
+        let mut subscription_ids = Vec::new();
+        if let Some(id) = entry.subscription_id {
+            subscription_ids.push(id);
+        }
+        Self {
+            qos: entry.qos,
+            no_local: entry.no_local,
+            retain_as_published: entry.retain_as_published,
+            subscription_ids,
+        }
+    }
+
+    fn merge(&mut self, entry: SubscriptionEntry) {
+        self.qos = self.qos.max(entry.qos);
+        // Only suppress local delivery if ALL matching subscriptions requested no_local.
+        self.no_local = self.no_local && entry.no_local;
+        self.retain_as_published = self.retain_as_published || entry.retain_as_published;
+        if let Some(id) = entry.subscription_id
+            && !self.subscription_ids.contains(&id)
+        {
+            self.subscription_ids.push(id);
+        }
+    }
+}
+
+/// Result of matching a topic against the `TopicTrie`.
+#[derive(Debug, Default)]
+pub struct MatchResult {
+    /// Direct (non-shared) subscribers: `client_id -> MatchedSub`.
+    pub direct: HashMap<String, MatchedSub>,
+    /// Shared subscription groups: `share_group -> (client_id -> MatchedSub)`.
+    pub shared: HashMap<String, HashMap<String, MatchedSub>>,
+}
 
 /// Prefix tree (Trie) for MQTT topic filter subscriptions.
 ///
 /// Supports exact levels, single-level wildcards (`+`), multi-level wildcards (`#`),
-/// and MQTT 3.1.1 §4.7.2 `$`-prefixed system topic isolation.
+/// MQTT §4.7.2 `$`-prefixed system topic isolation, and MQTT 5.0 Shared Subscriptions
+/// (`$share/{ShareName}/{filter}`).
 #[derive(Debug, Default)]
 pub struct TopicTrie {
     root: TrieNode,
@@ -14,14 +81,18 @@ pub struct TopicTrie {
 struct TrieNode {
     children: HashMap<String, TrieNode>,
     plus: Option<Box<TrieNode>>,
-    exact_subs: HashMap<String, QoS>,
-    hash_subs: HashMap<String, QoS>,
+    exact_subs: HashMap<String, SubscriptionEntry>,
+    hash_subs: HashMap<String, SubscriptionEntry>,
+    shared_exact: HashMap<String, HashMap<String, SubscriptionEntry>>,
+    shared_hash: HashMap<String, HashMap<String, SubscriptionEntry>>,
 }
 
 impl TrieNode {
     fn is_empty(&self) -> bool {
         self.exact_subs.is_empty()
             && self.hash_subs.is_empty()
+            && self.shared_exact.is_empty()
+            && self.shared_hash.is_empty()
             && self.plus.is_none()
             && self.children.is_empty()
     }
@@ -35,11 +106,33 @@ impl TopicTrie {
 
     /// Inserts or updates a subscription for `client_id` on a validated `filter`.
     pub fn subscribe(&mut self, filter: &str, client_id: &str, qos: QoS) {
+        self.subscribe_with_entry(filter, client_id, SubscriptionEntry::new(qos));
+    }
+
+    /// Inserts or updates a subscription (plain or `$share/{group}/{filter}`) with full options.
+    pub fn subscribe_with_entry(
+        &mut self,
+        filter: &str,
+        client_id: &str,
+        entry: SubscriptionEntry,
+    ) {
+        let (share_group, effective_filter) = match parse_shared_filter(filter) {
+            Some((group, underlying)) => (Some(group), underlying),
+            None => (None, filter),
+        };
+
         let mut node = &mut self.root;
-        for level in filter.split('/') {
+        for level in effective_filter.split('/') {
             match level {
                 "#" => {
-                    node.hash_subs.insert(client_id.to_owned(), qos);
+                    if let Some(group) = share_group {
+                        node.shared_hash
+                            .entry(group.to_owned())
+                            .or_default()
+                            .insert(client_id.to_owned(), entry);
+                    } else {
+                        node.hash_subs.insert(client_id.to_owned(), entry);
+                    }
                     return;
                 }
                 "+" => {
@@ -52,30 +145,49 @@ impl TopicTrie {
                 }
             }
         }
-        node.exact_subs.insert(client_id.to_owned(), qos);
+
+        if let Some(group) = share_group {
+            node.shared_exact
+                .entry(group.to_owned())
+                .or_default()
+                .insert(client_id.to_owned(), entry);
+        } else {
+            node.exact_subs.insert(client_id.to_owned(), entry);
+        }
     }
 
     /// Removes a subscription for `client_id` on `filter`, pruning empty trie nodes.
     /// Returns `true` if a subscription existed and was removed.
     pub fn unsubscribe(&mut self, filter: &str, client_id: &str) -> bool {
-        let levels: Vec<&str> = filter.split('/').collect();
-        remove_recursive(&mut self.root, &levels, client_id)
+        let (share_group, effective_filter) = match parse_shared_filter(filter) {
+            Some((group, underlying)) => (Some(group), underlying),
+            None => (None, filter),
+        };
+        let levels: Vec<&str> = effective_filter.split('/').collect();
+        remove_recursive(&mut self.root, &levels, share_group, client_id)
     }
 
-    /// Finds all clients matching a validated `topic` name.
-    ///
-    /// If a client matches through multiple overlapping subscriptions, it is returned
-    /// once with the highest granted QoS (MQTT 3.1.1 §3.3.5).
+    /// Matches all direct and shared subscriptions for a validated `topic` name.
     #[must_use]
-    pub fn matches(&self, topic: &str) -> HashMap<String, QoS> {
-        let mut matched = HashMap::new();
+    pub fn match_all(&self, topic: &str) -> MatchResult {
+        let mut result = MatchResult::default();
         if topic.is_empty() {
-            return matched;
+            return result;
         }
         let levels: Vec<&str> = topic.split('/').collect();
         let sys = is_sys_topic(topic);
-        match_recursive(&self.root, &levels, 0, sys, &mut matched);
-        matched
+        match_recursive(&self.root, &levels, 0, sys, &mut result);
+        result
+    }
+
+    /// Finds all direct clients matching a validated `topic` name.
+    #[must_use]
+    pub fn matches(&self, topic: &str) -> HashMap<String, QoS> {
+        self.match_all(topic)
+            .direct
+            .into_iter()
+            .map(|(id, m)| (id, m.qos))
+            .collect()
     }
 
     /// Returns true if no subscriptions are stored in the trie.
@@ -85,18 +197,44 @@ impl TopicTrie {
     }
 }
 
-fn remove_recursive(node: &mut TrieNode, levels: &[&str], client_id: &str) -> bool {
+fn remove_shared(
+    map: &mut HashMap<String, HashMap<String, SubscriptionEntry>>,
+    group: &str,
+    client_id: &str,
+) -> bool {
+    let Some(members) = map.get_mut(group) else {
+        return false;
+    };
+    let removed = members.remove(client_id).is_some();
+    if removed && members.is_empty() {
+        map.remove(group);
+    }
+    removed
+}
+
+fn remove_recursive(
+    node: &mut TrieNode,
+    levels: &[&str],
+    share_group: Option<&str>,
+    client_id: &str,
+) -> bool {
     let Some((&first, rest)) = levels.split_first() else {
-        return node.exact_subs.remove(client_id).is_some();
+        return match share_group {
+            Some(group) => remove_shared(&mut node.shared_exact, group, client_id),
+            None => node.exact_subs.remove(client_id).is_some(),
+        };
     };
 
     match first {
-        "#" => node.hash_subs.remove(client_id).is_some(),
+        "#" => match share_group {
+            Some(group) => remove_shared(&mut node.shared_hash, group, client_id),
+            None => node.hash_subs.remove(client_id).is_some(),
+        },
         "+" => {
             let Some(plus_node) = node.plus.as_mut() else {
                 return false;
             };
-            let removed = remove_recursive(plus_node, rest, client_id);
+            let removed = remove_recursive(plus_node, rest, share_group, client_id);
             if removed && plus_node.is_empty() {
                 node.plus = None;
             }
@@ -106,7 +244,7 @@ fn remove_recursive(node: &mut TrieNode, levels: &[&str], client_id: &str) -> bo
             let Some(child) = node.children.get_mut(literal) else {
                 return false;
             };
-            let removed = remove_recursive(child, rest, client_id);
+            let removed = remove_recursive(child, rest, share_group, client_id);
             if removed && child.is_empty() {
                 node.children.remove(literal);
             }
@@ -115,11 +253,24 @@ fn remove_recursive(node: &mut TrieNode, levels: &[&str], client_id: &str) -> bo
     }
 }
 
-fn merge_subs(source: &HashMap<String, QoS>, dest: &mut HashMap<String, QoS>) {
-    for (client_id, &qos) in source {
+fn merge_direct(
+    source: &HashMap<String, SubscriptionEntry>,
+    dest: &mut HashMap<String, MatchedSub>,
+) {
+    for (client_id, &entry) in source {
         dest.entry(client_id.clone())
-            .and_modify(|existing| *existing = (*existing).max(qos))
-            .or_insert(qos);
+            .and_modify(|existing| existing.merge(entry))
+            .or_insert_with(|| MatchedSub::from_entry(entry));
+    }
+}
+
+fn merge_shared(
+    source: &HashMap<String, HashMap<String, SubscriptionEntry>>,
+    dest: &mut HashMap<String, HashMap<String, MatchedSub>>,
+) {
+    for (group, members) in source {
+        let group_dest = dest.entry(group.clone()).or_default();
+        merge_direct(members, group_dest);
     }
 }
 
@@ -128,17 +279,19 @@ fn match_recursive(
     levels: &[&str],
     depth: usize,
     is_sys: bool,
-    out: &mut HashMap<String, QoS>,
+    out: &mut MatchResult,
 ) {
-    // MQTT 3.1.1 §4.7.2: leading '#' or '+' must NOT match '$'-prefixed topics.
+    // MQTT §4.7.2: leading '#' or '+' must NOT match '$'-prefixed topics.
     let allow_wildcards = !(depth == 0 && is_sys);
 
     if allow_wildcards {
-        merge_subs(&node.hash_subs, out);
+        merge_direct(&node.hash_subs, &mut out.direct);
+        merge_shared(&node.shared_hash, &mut out.shared);
     }
 
     if depth == levels.len() {
-        merge_subs(&node.exact_subs, out);
+        merge_direct(&node.exact_subs, &mut out.direct);
+        merge_shared(&node.shared_exact, &mut out.shared);
         return;
     }
 

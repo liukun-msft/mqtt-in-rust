@@ -1,6 +1,7 @@
 use clap::{Args, Parser, Subcommand};
-use mqtt_codec::{DEFAULT_MAX_PACKET_SIZE, QoS};
+use mqtt_codec::{DEFAULT_MAX_PACKET_SIZE, ProtocolVersion, QoS};
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 /// A clean, lightweight MQTT (3.1.1 & 5.0) dev broker built from scratch in Rust.
 #[derive(Debug, Parser)]
@@ -37,6 +38,18 @@ pub struct ServeArgs {
     /// Per-client bounded outbound queue capacity.
     #[arg(long, default_value_t = 256)]
     pub client_queue_size: usize,
+
+    /// Basic auth credentials in `user:pass` format (repeatable). Enables auth when provided.
+    #[arg(long = "user", value_parser = parse_user_credential)]
+    pub users: Vec<(String, String)>,
+
+    /// Path to PEM-encoded TLS server certificate chain (requires --tls-key).
+    #[arg(long, requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Path to PEM-encoded TLS server private key (requires --tls-cert).
+    #[arg(long, requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
 }
 
 impl Default for ServeArgs {
@@ -46,6 +59,9 @@ impl Default for ServeArgs {
             port: 1883,
             max_packet_size: DEFAULT_MAX_PACKET_SIZE,
             client_queue_size: 256,
+            users: Vec::new(),
+            tls_cert: None,
+            tls_key: None,
         }
     }
 }
@@ -60,6 +76,10 @@ pub struct PubArgs {
     #[arg(short, long, default_value_t = 1883)]
     pub port: u16,
 
+    /// MQTT protocol version (`3.1.1` or `5`).
+    #[arg(long, default_value = "3.1.1", value_parser = parse_protocol)]
+    pub protocol: ProtocolVersion,
+
     /// Topic name to publish to.
     #[arg(short, long)]
     pub topic: String,
@@ -68,7 +88,7 @@ pub struct PubArgs {
     #[arg(short, long, default_value = "")]
     pub message: String,
 
-    /// QoS level (0 or 1).
+    /// QoS level (0, 1, or 2).
     #[arg(short, long, default_value = "0", value_parser = parse_qos)]
     pub qos: QoS,
 
@@ -79,6 +99,14 @@ pub struct PubArgs {
     /// Optional custom MQTT client ID.
     #[arg(long)]
     pub client_id: Option<String>,
+
+    /// Optional username for authentication.
+    #[arg(short = 'u', long)]
+    pub username: Option<String>,
+
+    /// Optional password for authentication.
+    #[arg(short = 'P', long)]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -91,17 +119,29 @@ pub struct SubArgs {
     #[arg(short, long, default_value_t = 1883)]
     pub port: u16,
 
-    /// Topic filter to subscribe to (supports '+' and '#').
+    /// MQTT protocol version (`3.1.1` or `5`).
+    #[arg(long, default_value = "3.1.1", value_parser = parse_protocol)]
+    pub protocol: ProtocolVersion,
+
+    /// Topic filter to subscribe to (supports '+', '#', and '$share/{group}/{filter}').
     #[arg(short, long)]
     pub topic: String,
 
-    /// Requested QoS level (0 or 1).
+    /// Requested QoS level (0, 1, or 2).
     #[arg(short, long, default_value = "0", value_parser = parse_qos)]
     pub qos: QoS,
 
     /// Optional custom MQTT client ID.
     #[arg(long)]
     pub client_id: Option<String>,
+
+    /// Optional username for authentication.
+    #[arg(short = 'u', long)]
+    pub username: Option<String>,
+
+    /// Optional password for authentication.
+    #[arg(short = 'P', long)]
+    pub password: Option<String>,
 
     /// KeepAlive interval in seconds.
     #[arg(long, default_value_t = 30)]
@@ -116,6 +156,25 @@ fn parse_qos(s: &str) -> Result<QoS, String> {
     match s {
         "0" => Ok(QoS::AtMostOnce),
         "1" => Ok(QoS::AtLeastOnce),
-        _ => Err("QoS must be 0 or 1 in Phase 1".to_owned()),
+        "2" => Ok(QoS::ExactlyOnce),
+        _ => Err("QoS must be 0, 1, or 2".to_owned()),
     }
+}
+
+fn parse_protocol(s: &str) -> Result<ProtocolVersion, String> {
+    match s {
+        "3.1.1" | "3" | "4" => Ok(ProtocolVersion::V311),
+        "5" | "5.0" => Ok(ProtocolVersion::V50),
+        _ => Err("protocol must be '3.1.1' or '5'".to_owned()),
+    }
+}
+
+fn parse_user_credential(s: &str) -> Result<(String, String), String> {
+    let Some((user, pass)) = s.split_once(':') else {
+        return Err("credential must be in 'user:pass' format".to_owned());
+    };
+    if user.is_empty() {
+        return Err("username cannot be empty".to_owned());
+    }
+    Ok((user.to_owned(), pass.to_owned()))
 }

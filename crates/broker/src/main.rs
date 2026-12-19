@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use mqtt_broker::cli::{Cli, Command, ServeArgs};
 use mqtt_broker::client::{PubOptions, SubOptions, run_pub, run_sub};
-use mqtt_broker::{Broker, BrokerConfig, spawn_traffic_logger};
+use mqtt_broker::{Broker, BrokerConfig, TlsConfig, spawn_traffic_logger};
 use std::net::SocketAddr;
 use tracing_subscriber::EnvFilter;
 
@@ -17,11 +17,14 @@ async fn main() -> Result<()> {
             run_pub(PubOptions {
                 host: args.host,
                 port: args.port,
+                protocol: args.protocol,
                 topic: args.topic,
                 message: args.message,
                 qos: args.qos,
                 retain: args.retain,
                 client_id: args.client_id,
+                username: args.username,
+                password: args.password,
             })
             .await
         }
@@ -29,9 +32,12 @@ async fn main() -> Result<()> {
             run_sub(SubOptions {
                 host: args.host,
                 port: args.port,
+                protocol: args.protocol,
                 topic: args.topic,
                 qos: args.qos,
                 client_id: args.client_id,
+                username: args.username,
+                password: args.password,
                 keep_alive: args.keep_alive,
                 count: args.count,
             })
@@ -48,10 +54,17 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         .compact()
         .init();
 
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(TlsConfig::from_pem_files(cert, key)?),
+        _ => None,
+    };
+
     let config = BrokerConfig {
         bind_addr: SocketAddr::new(args.host, args.port),
         max_packet_size: args.max_packet_size,
         client_channel_capacity: args.client_queue_size,
+        users: args.users.into_iter().collect(),
+        tls,
         ..BrokerConfig::default()
     };
 
