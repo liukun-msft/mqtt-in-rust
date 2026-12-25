@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use mqtt_codec::{ProtocolVersion, QoS};
+use mqtt_codec::{Properties, ProtocolVersion, QoS};
 use std::fmt;
 use std::net::SocketAddr;
 use tokio::sync::broadcast;
@@ -15,6 +15,7 @@ pub enum DisconnectReason {
     DuplicateClientId,
     KeepAliveTimeout,
     SlowConsumer,
+    ServerShuttingDown,
     ProtocolError(String),
     IoError(String),
 }
@@ -27,6 +28,7 @@ impl fmt::Display for DisconnectReason {
             Self::DuplicateClientId => write!(f, "taken over by duplicate client_id"),
             Self::KeepAliveTimeout => write!(f, "keep-alive timeout"),
             Self::SlowConsumer => write!(f, "slow consumer queue full"),
+            Self::ServerShuttingDown => write!(f, "server shutting down"),
             Self::ProtocolError(msg) => write!(f, "protocol error: {msg}"),
             Self::IoError(msg) => write!(f, "io error: {msg}"),
         }
@@ -35,11 +37,12 @@ impl fmt::Display for DisconnectReason {
 
 /// Observable broker lifecycle and traffic events.
 ///
-/// Decouples the core Router from console logging (Phase 1), recording, and the TUI (Phase 3).
+/// Decouples the core Router from console logging, JSONL recording, and the TUI.
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
     BrokerStarted {
         addr: SocketAddr,
+        ws_addr: Option<SocketAddr>,
         tls: bool,
     },
     ClientConnected {
@@ -73,6 +76,7 @@ pub enum BrokerEvent {
         qos: QoS,
         retain: bool,
         payload: Bytes,
+        properties: Box<Properties>,
         matched_subscribers: usize,
     },
     WillTriggered {
@@ -133,9 +137,13 @@ pub fn spawn_traffic_logger(event_bus: &EventBus) -> tokio::task::JoinHandle<()>
 
 fn log_event(event: &BrokerEvent) {
     match event {
-        BrokerEvent::BrokerStarted { addr, tls } => {
+        BrokerEvent::BrokerStarted { addr, ws_addr, tls } => {
             let transport = if *tls { "TLS" } else { "TCP" };
-            info!(%addr, transport, "MQTT 3.1.1 & 5.0 broker listening");
+            if let Some(ws) = ws_addr {
+                info!(%addr, %ws, transport, "MQTT 3.1.1 & 5.0 broker listening (with WebSocket)");
+            } else {
+                info!(%addr, transport, "MQTT 3.1.1 & 5.0 broker listening");
+            }
         }
         BrokerEvent::ClientConnected {
             client_id,
@@ -204,6 +212,7 @@ fn log_event(event: &BrokerEvent) {
             retain,
             payload,
             matched_subscribers,
+            ..
         } => {
             info!(
                 event = "PUBLISH",

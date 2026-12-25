@@ -1,4 +1,5 @@
 use crate::events::{BrokerEvent, EventBus};
+use crate::tls::{ClientStream, ClientTlsOptions, connect_client_stream};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -14,7 +15,6 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
@@ -157,6 +157,7 @@ pub struct ReplayOptions {
     pub client_id: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub tls: ClientTlsOptions,
 }
 
 /// Replays a recorded JSONL traffic capture against an MQTT broker.
@@ -176,11 +177,7 @@ pub async fn run_replay(opts: ReplayOptions) -> Result<usize> {
         .client_id
         .unwrap_or_else(|| format!("mqtt-in-rust-replay-{}", std::process::id()));
 
-    let addr = format!("{}:{}", opts.host, opts.port);
-    let mut stream = TcpStream::connect(&addr)
-        .await
-        .with_context(|| format!("failed to connect to broker at {addr}"))?;
-    let _ = stream.set_nodelay(true);
+    let mut stream = connect_client_stream(&opts.host, opts.port, &opts.tls).await?;
 
     send_pkt(
         &mut stream,
@@ -329,7 +326,7 @@ pub async fn run_replay(opts: ReplayOptions) -> Result<usize> {
 }
 
 async fn send_pkt(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     packet: &Packet,
     version: ProtocolVersion,
     config: &CodecConfig,
@@ -341,7 +338,7 @@ async fn send_pkt(
 }
 
 async fn recv_pkt(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     version: ProtocolVersion,
     config: &CodecConfig,
@@ -358,7 +355,7 @@ async fn recv_pkt(
 }
 
 async fn wait_for_ack<F>(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     version: ProtocolVersion,
     config: &CodecConfig,

@@ -1,5 +1,6 @@
+use crate::tls::ClientTlsOptions;
 use clap::{Args, Parser, Subcommand};
-use mqtt_codec::{DEFAULT_MAX_PACKET_SIZE, ProtocolVersion, QoS};
+use mqtt_codec::{ProtocolVersion, QoS};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -21,25 +22,41 @@ pub enum Command {
     Sub(SubArgs),
     /// Replay a recorded JSONL traffic capture against an MQTT broker.
     Replay(ReplayArgs),
+    /// Run a built-in concurrent publish throughput & latency benchmark.
+    Bench(BenchArgs),
+    /// Generate a starter `mqtt-in-rust.toml` configuration file.
+    InitConfig(InitConfigArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct ServeArgs {
-    /// IP address to bind the TCP listener to.
-    #[arg(short = 'H', long, default_value = "127.0.0.1")]
-    pub host: IpAddr,
+    /// Path to a TOML configuration file (CLI flags override file values).
+    #[arg(short = 'c', long)]
+    pub config: Option<PathBuf>,
 
-    /// TCP port to listen on.
-    #[arg(short, long, default_value_t = 1883)]
-    pub port: u16,
+    /// IP address to bind the TCP (and optional WS) listener to [default: 127.0.0.1].
+    #[arg(short = 'H', long)]
+    pub host: Option<IpAddr>,
 
-    /// Maximum MQTT packet size in bytes.
-    #[arg(long, default_value_t = DEFAULT_MAX_PACKET_SIZE)]
-    pub max_packet_size: usize,
+    /// TCP port to listen on [default: 1883].
+    #[arg(short, long)]
+    pub port: Option<u16>,
 
-    /// Per-client bounded outbound queue capacity.
-    #[arg(long, default_value_t = 256)]
-    pub client_queue_size: usize,
+    /// Optional WebSocket listener port (e.g. 8083) for `ws://<host>:<ws_port>/mqtt`.
+    #[arg(long)]
+    pub ws_port: Option<u16>,
+
+    /// Maximum MQTT packet size in bytes [default: 1048576].
+    #[arg(long)]
+    pub max_packet_size: Option<usize>,
+
+    /// Per-client bounded outbound queue capacity [default: 256].
+    #[arg(long)]
+    pub client_queue_size: Option<usize>,
+
+    /// Interval in seconds to publish `$SYS/broker/*` metrics (0 disables `$SYS`) [default: 10].
+    #[arg(long)]
+    pub sys_interval: Option<u64>,
 
     /// Basic auth credentials in `user:pass` format (repeatable). Enables auth when provided.
     #[arg(long = "user", value_parser = parse_user_credential)]
@@ -62,18 +79,27 @@ pub struct ServeArgs {
     pub record: Option<PathBuf>,
 }
 
-impl Default for ServeArgs {
-    fn default() -> Self {
+#[derive(Debug, Args, Default, Clone)]
+pub struct ClientTlsArgs {
+    /// Connect using TLS (MQTTS).
+    #[arg(long)]
+    pub tls: bool,
+
+    /// Path to a custom PEM CA certificate file to trust (implies --tls).
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Skip TLS server certificate verification for local self-signed dev certs (implies --tls).
+    #[arg(long)]
+    pub insecure: bool,
+}
+
+impl From<ClientTlsArgs> for ClientTlsOptions {
+    fn from(value: ClientTlsArgs) -> Self {
         Self {
-            host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port: 1883,
-            max_packet_size: DEFAULT_MAX_PACKET_SIZE,
-            client_queue_size: 256,
-            users: Vec::new(),
-            tls_cert: None,
-            tls_key: None,
-            tui: false,
-            record: None,
+            enabled: value.tls,
+            ca_cert: value.ca_cert,
+            insecure: value.insecure,
         }
     }
 }
@@ -119,6 +145,21 @@ pub struct PubArgs {
     /// Optional password for authentication.
     #[arg(short = 'P', long)]
     pub password: Option<String>,
+
+    /// MQTT 5.0 Message Expiry Interval in seconds.
+    #[arg(long)]
+    pub message_expiry: Option<u32>,
+
+    /// MQTT 5.0 Content Type property (e.g. `application/json`).
+    #[arg(long)]
+    pub content_type: Option<String>,
+
+    /// MQTT 5.0 User Property in `key=value` format (repeatable).
+    #[arg(long = "user-prop", value_parser = parse_user_prop)]
+    pub user_properties: Vec<(String, String)>,
+
+    #[command(flatten)]
+    pub tls: ClientTlsArgs,
 }
 
 #[derive(Debug, Args)]
@@ -162,6 +203,9 @@ pub struct SubArgs {
     /// Exit automatically after receiving N messages.
     #[arg(short = 'n', long)]
     pub count: Option<usize>,
+
+    #[command(flatten)]
+    pub tls: ClientTlsArgs,
 }
 
 #[derive(Debug, Args)]
@@ -204,6 +248,62 @@ pub struct ReplayArgs {
     /// Optional password for authentication.
     #[arg(short = 'P', long)]
     pub password: Option<String>,
+
+    #[command(flatten)]
+    pub tls: ClientTlsArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Target broker hostname or IP.
+    #[arg(short = 'H', long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// Target broker TCP port.
+    #[arg(short, long, default_value_t = 1883)]
+    pub port: u16,
+
+    /// MQTT protocol version (`3.1.1` or `5`).
+    #[arg(long, default_value = "5", value_parser = parse_protocol)]
+    pub protocol: ProtocolVersion,
+
+    /// Number of concurrent publishing clients.
+    #[arg(short = 'c', long, default_value_t = 8)]
+    pub clients: usize,
+
+    /// Number of messages each client publishes.
+    #[arg(short = 'n', long, default_value_t = 500)]
+    pub messages: usize,
+
+    /// Payload size in bytes.
+    #[arg(short = 's', long, default_value_t = 64)]
+    pub payload_size: usize,
+
+    /// QoS level (0, 1, or 2).
+    #[arg(short, long, default_value = "1", value_parser = parse_qos)]
+    pub qos: QoS,
+
+    /// Topic prefix (`<prefix>/<client_idx>`).
+    #[arg(short, long, default_value = "bench/client")]
+    pub topic_prefix: String,
+
+    /// Optional username for authentication.
+    #[arg(short = 'u', long)]
+    pub username: Option<String>,
+
+    /// Optional password for authentication.
+    #[arg(short = 'P', long)]
+    pub password: Option<String>,
+
+    #[command(flatten)]
+    pub tls: ClientTlsArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct InitConfigArgs {
+    /// Optional output file path (prints to stdout when omitted).
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
 }
 
 fn parse_qos(s: &str) -> Result<QoS, String> {
@@ -231,4 +331,14 @@ fn parse_user_credential(s: &str) -> Result<(String, String), String> {
         return Err("username cannot be empty".to_owned());
     }
     Ok((user.to_owned(), pass.to_owned()))
+}
+
+fn parse_user_prop(s: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = s.split_once('=') else {
+        return Err("user property must be in 'key=value' format".to_owned());
+    };
+    if k.is_empty() {
+        return Err("user property key cannot be empty".to_owned());
+    }
+    Ok((k.to_owned(), v.to_owned()))
 }

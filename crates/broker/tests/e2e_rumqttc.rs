@@ -226,7 +226,7 @@ async fn wildcard_routing_dedup_and_sys_isolation() {
     .await;
 
     let sys_msg = wait_for_incoming(&mut el_b, Duration::from_secs(3), |inc| match inc {
-        Incoming::Publish(p) => Some(p),
+        Incoming::Publish(p) if !p.retain && p.topic == "$SYS/broker/version" => Some(p),
         _ => None,
     })
     .await;
@@ -582,6 +582,7 @@ async fn builtin_pub_and_sub_roundtrip() {
         client_id: Some("cli-sub-test".into()),
         username: None,
         password: None,
+        tls: Default::default(),
         keep_alive: 10,
         count: Some(1),
     }));
@@ -610,6 +611,10 @@ async fn builtin_pub_and_sub_roundtrip() {
         client_id: Some("cli-pub-test".into()),
         username: None,
         password: None,
+        tls: Default::default(),
+        message_expiry: None,
+        content_type: None,
+        user_properties: Vec::new(),
     })
     .await
     .expect("built-in pub should succeed");

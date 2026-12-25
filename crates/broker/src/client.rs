@@ -1,3 +1,4 @@
+use crate::tls::{ClientStream, ClientTlsOptions, connect_client_stream};
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use mqtt_codec::{
@@ -8,7 +9,6 @@ use mqtt_codec::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 /// Options for the built-in `pub` command.
 #[derive(Debug, Clone)]
@@ -23,6 +23,10 @@ pub struct PubOptions {
     pub client_id: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub tls: ClientTlsOptions,
+    pub message_expiry: Option<u32>,
+    pub content_type: Option<String>,
+    pub user_properties: Vec<(String, String)>,
 }
 
 /// Options for the built-in `sub` command.
@@ -36,6 +40,7 @@ pub struct SubOptions {
     pub client_id: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub tls: ClientTlsOptions,
     pub keep_alive: u16,
     pub count: Option<usize>,
 }
@@ -49,7 +54,7 @@ fn default_client_id(prefix: &str) -> String {
 }
 
 async fn send_packet(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     packet: &Packet,
     version: ProtocolVersion,
     config: &CodecConfig,
@@ -61,7 +66,7 @@ async fn send_packet(
 }
 
 async fn recv_packet(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     version: ProtocolVersion,
     config: &CodecConfig,
@@ -84,18 +89,15 @@ struct ConnectParams<'a> {
     client_id: String,
     username: Option<String>,
     password: Option<String>,
+    tls: &'a ClientTlsOptions,
     keep_alive: u16,
 }
 
 async fn connect_client(
     params: ConnectParams<'_>,
     config: &CodecConfig,
-) -> Result<(TcpStream, BytesMut)> {
-    let addr = format!("{}:{}", params.host, params.port);
-    let mut stream = TcpStream::connect(&addr)
-        .await
-        .with_context(|| format!("failed to connect to broker at {addr}"))?;
-    let _ = stream.set_nodelay(true);
+) -> Result<(ClientStream, BytesMut)> {
+    let mut stream = connect_client_stream(params.host, params.port, params.tls).await?;
 
     send_packet(
         &mut stream,
@@ -146,6 +148,7 @@ pub async fn run_pub(opts: PubOptions) -> Result<()> {
             client_id,
             username: opts.username,
             password: opts.password,
+            tls: &opts.tls,
             keep_alive: 30,
         },
         &config,
@@ -158,6 +161,13 @@ pub async fn run_pub(opts: PubOptions) -> Result<()> {
         Some(1)
     };
 
+    let properties = Properties {
+        message_expiry_interval: opts.message_expiry,
+        content_type: opts.content_type,
+        user_properties: opts.user_properties,
+        ..Properties::default()
+    };
+
     send_packet(
         &mut stream,
         &Packet::Publish(PublishPacket {
@@ -167,7 +177,7 @@ pub async fn run_pub(opts: PubOptions) -> Result<()> {
             topic: opts.topic.clone(),
             packet_id,
             payload: Bytes::from(opts.message.into_bytes()),
-            properties: Properties::default(),
+            properties,
         }),
         version,
         &config,
@@ -245,6 +255,7 @@ pub async fn run_sub(opts: SubOptions) -> Result<()> {
             client_id,
             username: opts.username,
             password: opts.password,
+            tls: &opts.tls,
             keep_alive: opts.keep_alive,
         },
         &config,
@@ -342,7 +353,7 @@ pub async fn run_sub(opts: SubOptions) -> Result<()> {
 }
 
 async fn handle_inbound_publish(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     p: &PublishPacket,
     version: ProtocolVersion,
     config: &CodecConfig,

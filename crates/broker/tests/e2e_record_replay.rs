@@ -145,6 +145,7 @@ async fn record_and_replay_preserves_utf8_and_binary_payloads() {
         client_id: Some("replayer".into()),
         username: None,
         password: None,
+        tls: Default::default(),
     })
     .await
     .unwrap();

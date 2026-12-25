@@ -833,6 +833,7 @@ async fn basic_authentication_and_v5_cli_qos2() {
         client_id: Some("auth-sub".into()),
         username: Some("alice".into()),
         password: Some("s3cr3t".into()),
+        tls: Default::default(),
         keep_alive: 15,
         count: Some(1),
     }));
@@ -860,6 +861,10 @@ async fn basic_authentication_and_v5_cli_qos2() {
         client_id: Some("auth-pub".into()),
         username: Some("alice".into()),
         password: Some("s3cr3t".into()),
+        tls: Default::default(),
+        message_expiry: None,
+        content_type: None,
+        user_properties: Vec::new(),
     })
     .await
     .expect("authenticated v5 QoS 2 pub should succeed");

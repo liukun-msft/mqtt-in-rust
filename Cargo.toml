@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/liukun-msft/mqtt-in-rust"
@@ -18,6 +18,10 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.25"
 rustls = { version = "0.22", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"
+rustls-native-certs = "0.7"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

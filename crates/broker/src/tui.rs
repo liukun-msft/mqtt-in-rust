@@ -6,13 +6,13 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use mqtt_codec::{ProtocolVersion, QoS};
+use mqtt_codec::{Properties, ProtocolVersion, QoS};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
+    Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use std::collections::{BTreeMap, VecDeque};
@@ -72,6 +72,7 @@ pub struct MessageView {
     pub qos: QoS,
     pub retain: bool,
     pub payload: Bytes,
+    pub properties: Properties,
     pub matched_subscribers: usize,
 }
 
@@ -133,11 +134,14 @@ struct FlatTopicRow<'a> {
 /// Pure, decoupled TUI state machine driven solely by `BrokerEvent`s and key events.
 pub struct TuiState {
     pub listen_addr: SocketAddr,
+    pub ws_addr: Option<SocketAddr>,
     pub tls: bool,
     pub started_at: Instant,
     pub active_tab: TuiTab,
     pub paused: bool,
     pub force_hex: bool,
+    pub hide_sys: bool,
+    pub show_help: bool,
     pub filter_input: String,
     pub editing_filter: bool,
     pub total_messages: u64,
@@ -157,16 +161,19 @@ pub struct TuiState {
 
 impl TuiState {
     #[must_use]
-    pub fn new(listen_addr: SocketAddr, tls: bool) -> Self {
+    pub fn new(listen_addr: SocketAddr, ws_addr: Option<SocketAddr>, tls: bool) -> Self {
         let mut throughput_history = VecDeque::with_capacity(SPARKLINE_BUCKETS);
         throughput_history.resize(SPARKLINE_BUCKETS, 0);
         Self {
             listen_addr,
+            ws_addr,
             tls,
             started_at: Instant::now(),
             active_tab: TuiTab::Messages,
             paused: false,
             force_hex: false,
+            hide_sys: false,
+            show_help: false,
             filter_input: String::new(),
             editing_filter: false,
             total_messages: 0,
@@ -210,8 +217,9 @@ impl TuiState {
     pub fn apply_event(&mut self, event: BrokerEvent) {
         self.tick_throughput();
         match event {
-            BrokerEvent::BrokerStarted { addr, tls } => {
+            BrokerEvent::BrokerStarted { addr, ws_addr, tls } => {
                 self.listen_addr = addr;
+                self.ws_addr = ws_addr;
                 self.tls = tls;
             }
             BrokerEvent::ClientConnected {
@@ -277,6 +285,7 @@ impl TuiState {
                 qos,
                 retain,
                 payload,
+                properties,
                 matched_subscribers,
             } => {
                 self.total_messages += 1;
@@ -295,6 +304,7 @@ impl TuiState {
                         qos,
                         retain,
                         payload,
+                        properties: *properties,
                         matched_subscribers,
                     };
                     self.next_seq += 1;
@@ -338,8 +348,18 @@ impl TuiState {
             return false;
         }
 
+        if self.show_help {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) {
+                self.show_help = false;
+            } else if key.code == KeyCode::Char('q') {
+                return true;
+            }
+            return false;
+        }
+
         match key.code {
             KeyCode::Char('q') => return true,
+            KeyCode::Char('?') => self.show_help = !self.show_help,
             KeyCode::Char('1') => self.active_tab = TuiTab::Messages,
             KeyCode::Char('2') => self.active_tab = TuiTab::Clients,
             KeyCode::Char('3') => self.active_tab = TuiTab::Topics,
@@ -357,6 +377,10 @@ impl TuiState {
             }
             KeyCode::Char(' ') => self.paused = !self.paused,
             KeyCode::Char('x') => self.force_hex = !self.force_hex,
+            KeyCode::Char('s') => {
+                self.hide_sys = !self.hide_sys;
+                self.selected_message = 0;
+            }
             KeyCode::Char('c') => {
                 self.messages.clear();
                 self.selected_message = 0;
@@ -412,6 +436,9 @@ impl TuiState {
             .iter()
             .rev() // newest first for immediate visibility
             .filter(|m| {
+                if self.hide_sys && m.topic.starts_with("$SYS/") {
+                    return false;
+                }
                 needle.is_empty()
                     || m.topic.to_ascii_lowercase().contains(&needle)
                     || m.client_id.to_ascii_lowercase().contains(&needle)
@@ -453,6 +480,10 @@ impl TuiState {
         }
 
         self.render_footer(frame, outer[3]);
+
+        if self.show_help {
+            render_help_modal(frame, frame.area());
+        }
     }
 
     fn render_header(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -462,10 +493,13 @@ impl TuiState {
             .split(area);
 
         let uptime = format_duration(self.started_at.elapsed());
-        let transport = if self.tls {
-            "MQTTS (TLS)"
-        } else {
-            "MQTT (TCP)"
+        let transport = if self.tls { "mqtts" } else { "mqtt" };
+        let ws_part = match self.ws_addr {
+            Some(ws) => {
+                let scheme = if self.tls { "wss" } else { "ws" };
+                format!("  {scheme}://{ws}/mqtt")
+            }
+            None => String::new(),
         };
         let status_span = if self.paused {
             Span::styled(
@@ -494,7 +528,11 @@ impl TuiState {
                 status_span,
                 Span::raw(" "),
                 Span::styled(
-                    format!("mqtt-in-rust  {transport}://{}", self.listen_addr),
+                    format!(
+                        "mqtt-in-rust v{}  {transport}://{}{ws_part}",
+                        env!("CARGO_PKG_VERSION"),
+                        self.listen_addr
+                    ),
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
@@ -705,8 +743,32 @@ impl TuiState {
                     ),
                     Span::raw(format!("   Size: {} bytes", msg.payload.len())),
                 ]),
-                Line::from("────────────────────────────────────────"),
             ];
+            if !msg.properties.is_empty() {
+                let mut prop_parts = Vec::new();
+                if let Some(ct) = &msg.properties.content_type {
+                    prop_parts.push(format!("content-type={ct}"));
+                }
+                if let Some(exp) = msg.properties.message_expiry_interval {
+                    prop_parts.push(format!("expiry={exp}s"));
+                }
+                if let Some(rt) = &msg.properties.response_topic {
+                    prop_parts.push(format!("reply-to={rt}"));
+                }
+                if let Some(pfi) = msg.properties.payload_format_indicator {
+                    prop_parts.push(format!("fmt={pfi}"));
+                }
+                for (k, v) in &msg.properties.user_properties {
+                    prop_parts.push(format!("{k}={v}"));
+                }
+                if !prop_parts.is_empty() {
+                    lines.push(Line::from(vec![
+                        Span::styled("MQTT5: ", Style::default().fg(Color::Magenta)),
+                        Span::raw(prop_parts.join("  ")),
+                    ]));
+                }
+            }
+            lines.push(Line::from("────────────────────────────────────────"));
             for l in body.lines() {
                 lines.push(Line::from(l.to_owned()));
             }
@@ -954,25 +1016,62 @@ impl TuiState {
     fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
         let hex_label = if self.force_hex { "Auto" } else { "Hex" };
         let pause_label = if self.paused { "Resume" } else { "Pause" };
+        let sys_label = if self.hide_sys { "+$SYS" } else { "-$SYS" };
         let footer = Paragraph::new(Line::from(vec![
             Span::styled(" [1-3/Tab] ", Style::default().fg(Color::Cyan)),
             Span::raw("View  "),
-            Span::styled("[↑↓/j/k] ", Style::default().fg(Color::Cyan)),
-            Span::raw("Navigate  "),
+            Span::styled("[↑↓/jk] ", Style::default().fg(Color::Cyan)),
+            Span::raw("Nav  "),
             Span::styled("[/] ", Style::default().fg(Color::Cyan)),
             Span::raw("Filter  "),
             Span::styled("[Space] ", Style::default().fg(Color::Cyan)),
             Span::raw(format!("{pause_label}  ")),
             Span::styled("[x] ", Style::default().fg(Color::Cyan)),
             Span::raw(format!("{hex_label}  ")),
+            Span::styled("[s] ", Style::default().fg(Color::Cyan)),
+            Span::raw(format!("{sys_label}  ")),
             Span::styled("[c] ", Style::default().fg(Color::Cyan)),
             Span::raw("Clear  "),
+            Span::styled("[?] ", Style::default().fg(Color::Yellow)),
+            Span::raw("Help  "),
             Span::styled("[q] ", Style::default().fg(Color::Red)),
             Span::raw("Quit"),
         ]))
         .style(Style::default().bg(Color::Black).fg(Color::White));
         frame.render_widget(footer, area);
     }
+}
+
+fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
+    let width = 56u16.min(area.width.saturating_sub(4));
+    let height = 14u16.min(area.height.saturating_sub(2));
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let help = Paragraph::new(vec![
+        Line::from("  1 / 2 / 3 or Tab   Switch Messages / Clients / Topics"),
+        Line::from("  ↑ / ↓ or k / j     Move selection up / down"),
+        Line::from("  g / G              Jump to top / bottom"),
+        Line::from("  /                  Filter messages by topic or client"),
+        Line::from("  Esc                Clear active filter or close help"),
+        Line::from("  Space              Pause / resume live capture"),
+        Line::from("  x                  Toggle Auto (JSON/UTF-8) vs Hexdump"),
+        Line::from("  s                  Toggle hiding $SYS/ system topics"),
+        Line::from("  c                  Clear message buffer"),
+        Line::from("  ?                  Toggle this help overlay"),
+        Line::from("  q / Ctrl-C         Exit TUI and stop broker"),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(" Keyboard Shortcuts (Esc or ? to close) "),
+    );
+    frame.render_widget(help, popup);
 }
 
 /// Formats a payload for preview as pretty-printed JSON, UTF-8 text, or classic hexdump.
@@ -1087,7 +1186,12 @@ fn restore_terminal_on_panic() {
 /// Runs the interactive TUI loop until the user quits (`q` / `Ctrl-C`).
 ///
 /// Consumes `EventBus` non-blockingly so the core MQTT Router is never slowed down.
-pub async fn run_tui(listen_addr: SocketAddr, tls: bool, event_bus: EventBus) -> Result<()> {
+pub async fn run_tui(
+    listen_addr: SocketAddr,
+    ws_addr: Option<SocketAddr>,
+    tls: bool,
+    event_bus: EventBus,
+) -> Result<()> {
     let mut rx = event_bus.subscribe();
 
     // Install a panic hook that restores terminal state before printing the panic message.
@@ -1099,7 +1203,7 @@ pub async fn run_tui(listen_addr: SocketAddr, tls: bool, event_bus: EventBus) ->
 
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut guard = TerminalGuard::enter()?;
-        let mut state = TuiState::new(listen_addr, tls);
+        let mut state = TuiState::new(listen_addr, ws_addr, tls);
 
         loop {
             // Drain all pending broker events without blocking.
@@ -1157,7 +1261,8 @@ mod tests {
     #[test]
     fn tui_state_renders_all_tabs_on_test_backend() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1883);
-        let mut state = TuiState::new(addr, false);
+        let ws = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8083);
+        let mut state = TuiState::new(addr, Some(ws), false);
 
         state.apply_event(BrokerEvent::ClientConnected {
             client_id: "sensor-1".into(),
@@ -1177,6 +1282,12 @@ mod tests {
             qos: QoS::AtLeastOnce,
             retain: true,
             payload: Bytes::from_static(br#"{"value":24.2}"#),
+            properties: Box::new(Properties {
+                content_type: Some("application/json".into()),
+                message_expiry_interval: Some(60),
+                user_properties: vec![("unit".into(), "C".into())],
+                ..Properties::default()
+            }),
             matched_subscribers: 1,
         });
 
@@ -1187,6 +1298,17 @@ mod tests {
             state.active_tab = tab;
             terminal.draw(|f| state.render(f)).unwrap();
         }
+
+        // Toggle help overlay and render it.
+        assert!(!state.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)));
+        assert!(state.show_help);
+        terminal.draw(|f| state.render(f)).unwrap();
+        assert!(!state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!state.show_help);
+
+        // Toggle $SYS hiding.
+        assert!(!state.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)));
+        assert!(state.hide_sys);
 
         // Verify filter, pause, hex toggle, clear, and quit key bindings.
         assert!(!state.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
