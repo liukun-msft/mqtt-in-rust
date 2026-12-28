@@ -6,8 +6,9 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/liukun-msft/mqtt-in-rust"
 
@@ -34,4 +35,4 @@ base64 = "0.22"
 proptest = "1"
 rumqttc = "0.24"
 rcgen = "0.13"
-mqtt-codec = { path = "crates/mqtt-codec" }
+mqtt-codec = { package = "mqtt-in-rust-codec", version = "1.0.1", path = "crates/mqtt-codec" }

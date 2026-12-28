@@ -144,34 +144,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "broker"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "base64",
- "bytes",
- "clap",
- "crossterm",
- "futures-util",
- "mqtt-codec",
- "ratatui",
- "rcgen",
- "rumqttc",
- "rustls",
- "rustls-native-certs",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -729,8 +701,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqtt-codec"
-version = "1.0.0"
+name = "mqtt-in-rust"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "clap",
+ "crossterm",
+ "futures-util",
+ "mqtt-in-rust-codec",
+ "ratatui",
+ "rcgen",
+ "rumqttc",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "mqtt-in-rust-codec"
+version = "1.0.1"
 dependencies = [
  "bytes",
  "proptest",

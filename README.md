@@ -1,10 +1,90 @@
 # mqtt-in-rust
 
+[![CI](https://github.com/liukun-msft/mqtt-in-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/liukun-msft/mqtt-in-rust/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/liukun-msft/mqtt-in-rust)](https://github.com/liukun-msft/mqtt-in-rust/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+
 A clean, lightweight **MQTT 3.1.1 & 5.0** dev broker built from scratch in Rust — with **TCP / TLS / WebSocket** transports, a real-time interactive **TUI traffic inspector**, **JSONL traffic recording/replay**, and a built-in **benchmark** tool.
 
-Designed as a **zero-config, single-binary** local MQTT broker for development, debugging, IoT prototyping, and CI/integration testing — zero Docker, zero external dependencies.
+Designed as a **zero-config, ~6.4 MiB single binary** for local IoT development, protocol debugging, and CI integration tests — **no Docker, no Erlang VM, no config files required**.
 
-## Highlights (`v1.0.0`)
+## TUI Traffic Inspector Preview
+
+Launch `mqtt-in-rust serve --ws-port 8083 --tui` to inspect live traffic without adding latency to message routing (reproducible VHS recording script in [`docs/demo.tape`](docs/demo.tape)):
+
+```text
+┌ Broker Overview ─────────────────────────────────────────┐┌ Throughput: 128 msg/s (60s) ───────┐
+│  LIVE  mqtt-in-rust v1.0.1  mqtt://127.0.0.1:1883        ││        ▁▂▃▅▆█▇▅▃▂▁▂▄▆▇█▆▄▂▁▂▃▅▆█ │
+│        ws://127.0.0.1:8083/mqtt   Uptime: 00:04:12       ││ ▁▁▂▃▄▆▇█████████████████████████ │
+│ Clients: 3 online (1 offline)  Subs: 6  Msgs: 482  54KiB │└────────────────────────────────────┘
+└──────────────────────────────────────────────────────────┘
+┌ Views ───────────────────────────────────────┐┌ Filter ────────────────────────────────────────┐
+│ [1] Messages (482) │ [2] Clients (4) │ [3] Topic Tree ││ Press '/' to filter by topic or client...      │
+└──────────────────────────────────────────────┘└────────────────────────────────────────────────┘
+┌ Live Messages (482) ─────────────────────────────┐┌ Payload Inspector ─────────────────────────┐
+│ #   Time    Client      Topic             QoS Sz ││ Topic: sensors/room1/temp                  │
+│ 482 +42.1s  edge-gw-1   sensors/room1/..  1  37B ││ Client: edge-gw-1  QoS: 1  Retain: true    │
+│ 481 +41.4s  edge-gw-2   sensors/room2/..  2  37B ││ Format: [JSON]   Size: 37 bytes            │
+│ 480 +40.9s  alert-svc   alerts/gateway    1  23B ││ MQTT5: content-type=application/json       │
+│ 479 +38.0s  edge-gw-1   sensors/room1/..  1  37B ││        unit=celsius                        │
+│                                                  ││ ────────────────────────────────────────── │
+│                                                  ││ {                                          │
+│                                                  ││   "humidity": 48,                          │
+│                                                  ││   "ok": true,                              │
+│                                                  ││   "temp": 23.5                             │
+│                                                  ││ }                                          │
+└──────────────────────────────────────────────────┘└────────────────────────────────────────────┘
+ [1-3/Tab] View  [↑↓/jk] Nav  [/] Filter  [Space] Pause  [x] Hex  [s] -$SYS  [c] Clear  [?] Help  [q] Quit
+```
+
+## Installation
+
+### Option 1: Pre-built Single Binary (Recommended)
+
+Download the latest archive for **Linux (`x86_64`)**, **macOS (`aarch64`)**, or **Windows (`x86_64`)** from [GitHub Releases](https://github.com/liukun-msft/mqtt-in-rust/releases/latest) and place `mqtt-in-rust` on your `PATH`.
+
+### Option 2: Install via Cargo
+
+```bash
+cargo install --git https://github.com/liukun-msft/mqtt-in-rust mqtt-in-rust
+```
+
+### Option 3: Build & Run from Source
+
+```bash
+git clone https://github.com/liukun-msft/mqtt-in-rust.git
+cd mqtt-in-rust
+cargo run --release --bin mqtt-in-rust -- serve --tui
+```
+
+## Benchmarks
+
+Measured locally using the built-in `mqtt-in-rust bench` command against a release build (`mqtt-in-rust 1.0.1`, `--sys-interval 0`, `RUST_LOG=error`):
+
+- **Environment**: AMD EPYC 7763 (16 logical cores), Windows 11 Enterprise, Rust 1.100.1 (`--release`)
+- **Single binary size**: **6.42 MiB**
+- **Memory footprint**: **9.43 MiB** idle RSS → **10.87 MiB** peak RSS across 220,000 published messages
+
+| Scenario (MQTT 5.0, 8 concurrent clients, 64 B payload) | Messages | Throughput | Bandwidth | Avg Latency | P95 Latency |
+|---|---:|---:|---:|---:|---:|
+| **QoS 0** (`-c 8 -n 20000 -s 64 -q 0`) | 160,000 | **211,169 msg/s** | 12.89 MiB/s | — | — |
+| **QoS 1** (`-c 8 -n 5000 -s 64 -q 1`, per-msg `PUBACK`) | 40,000 | **32,167 msg/s** | 1.96 MiB/s | **0.25 ms** | **0.40 ms** |
+| **QoS 2** (`-c 8 -n 2500 -s 64 -q 2`, 4-step handshake) | 20,000 | **15,771 msg/s** | 0.96 MiB/s | **0.50 ms** | **0.91 ms** |
+
+### Reproduce Locally
+
+```bash
+# Terminal 1: start release broker
+RUST_LOG=error mqtt-in-rust serve -p 18839 --sys-interval 0
+
+# Terminal 2: run QoS 0 / 1 / 2 benchmarks
+mqtt-in-rust bench -p 18839 --protocol 5 -c 8 -n 20000 -s 64 -q 0
+mqtt-in-rust bench -p 18839 --protocol 5 -c 8 -n 5000  -s 64 -q 1
+mqtt-in-rust bench -p 18839 --protocol 5 -c 8 -n 2500  -s 64 -q 2
+```
+
+## Highlights
 
 - **Dual-Protocol Auto-Negotiation**: Simultaneously serves **MQTT 3.1.1** and **MQTT 5.0** on the same port with seamless cross-version routing.
 - **Multi-Transport**: Native **TCP**, **TLS (MQTTS)** (`--tls-cert` / `--tls-key`), and **MQTT over WebSocket (WS / WSS)** (`--ws-port`, supporting `mqtt` / `mqttv3.1` subprotocols for browsers and MQTT.js).
@@ -19,8 +99,7 @@ Designed as a **zero-config, single-binary** local MQTT broker for development, 
 - **Persistent Sessions & Expiry**: Preserves subscriptions and bounded offline QoS 1/2 queues across disconnects (`clean_session=0` / `clean_start=0` + `session_expiry_interval`), with automatic expiration sweeping.
 - **Declarative TOML Config & Topic ACL**: Zero-config out of the box, or configure `--config mqtt-in-rust.toml` (generated via `init-config`) with per-user `publish`/`subscribe` Topic ACLs and basic auth.
 - **`$SYS/broker/*` Monitoring Topics**: Periodic retained broker metrics (`version`, `uptime`, `clients/*`, `subscriptions/count`, `messages/*`, `bytes/*`).
-- **Real-Time TUI Inspector (`serve --tui`)**: Interactive `ratatui` dashboard with a 60s throughput sparkline, Clients / Topic Tree / Live Messages views, MQTT 5.0 property display, automatic JSON / UTF-8 / Hex payload preview, `$SYS` toggle, and help overlay.
-- **Dev Tooling Built In**: `pub`, `sub`, `serve --record` + `replay`, `bench`, and `init-config` — all inside one binary, with client-side TLS support (`--tls` / `--ca-cert` / `--insecure`).
+- **All-in-One Dev Tooling**: `serve`, `pub`, `sub`, `serve --record` + `replay`, `bench`, and `init-config` — with client-side TLS support (`--tls` / `--ca-cert` / `--insecure`).
 
 ## Architecture
 
@@ -41,7 +120,7 @@ flowchart LR
     ROUTER -->|try_send| RW1
     ROUTER -->|try_send| RW2
 
-    subgraph "crates/broker"
+    subgraph "crates/broker (mqtt-in-rust)"
         ROUTER[Single Router Actor\nTopicTrie + ACL + QoS 2 + Sessions + $SYS]
         BUS[EventBus\nnon-blocking broadcast]
         LOG[Structured Traffic Logger]
@@ -56,8 +135,8 @@ flowchart LR
 
 ### Workspace Layout
 
-- **`crates/mqtt-codec`**: Pure Sans-IO MQTT 3.1.1 & 5.0 codec depending only on `bytes` and `thiserror` (no `tokio`). Implements all 15 control packets (`CONNECT`..`AUTH`), full MQTT 5.0 Properties, Reason Codes, Subscription Options, strict `max_packet_size`, 4-byte variable integer bounds, UTF-8 / NUL checks, and topic/filter/shared-subscription validation.
-- **`crates/broker`** (binary: `mqtt-in-rust`): Async `tokio` TCP/TLS/WebSocket broker built around a lock-free single Router Actor owning `TopicTrie`, independent per-connection read/write tasks, bounded per-client outbound queues (`mpsc`), Topic ACL, `$SYS` publisher, decoupled `EventBus`, `ratatui` TUI, JSONL record/replay, `bench`, and built-in `pub`/`sub` clients.
+- **`crates/mqtt-codec`**: Pure Sans-IO MQTT 3.1.1 & 5.0 codec depending only on `bytes` and `thiserror` (zero `tokio`). Implements all 15 control packets (`CONNECT`..`AUTH`), full MQTT 5.0 Properties, Reason Codes, Subscription Options, strict `max_packet_size`, 4-byte variable integer bounds, UTF-8 / NUL checks, and topic/filter/shared-subscription validation.
+- **`crates/broker`** (package & binary: `mqtt-in-rust`, lib: `mqtt_broker`): Async `tokio` TCP/TLS/WebSocket broker built around a lock-free single Router Actor owning `TopicTrie`, independent per-connection read/write tasks, bounded per-client outbound queues (`mpsc`), Topic ACL, `$SYS` publisher, decoupled `EventBus`, `ratatui` TUI, JSONL record/replay, `bench`, and built-in `pub`/`sub` clients.
 
 ## Protocol Support Matrix
 
@@ -117,7 +196,7 @@ mqtt-in-rust pub --protocol 5 \
 mqtt-in-rust pub -p 8883 --insecure -u alice -P secret -t "secure/ping" -m "hello" -q 1
 ```
 
-### 3. Record, Replay & Benchmark
+### 3. Record & Replay Traffic
 
 ```bash
 # Record live broker traffic to JSONL (preserves both UTF-8 and binary payloads)
@@ -125,21 +204,9 @@ mqtt-in-rust serve --record session.jsonl
 
 # Replay captured traffic at 2x speed (or --no-delay / --loop)
 mqtt-in-rust replay session.jsonl --protocol 5 --speed 2.0
-
-# Run built-in concurrent publish throughput & latency benchmark
-mqtt-in-rust bench --clients 8 --messages 1000 --qos 1 --payload-size 128
 ```
 
-## TUI Dashboard (`serve --tui`)
-
-The interactive TUI consumes `EventBus` non-blockingly so it never slows down routing, and restores terminal state safely on normal exit or panic.
-
-- **Overview Bar**: TCP/TLS & WebSocket URLs, uptime, online & persisted-offline client counts, subscriptions, total messages/bytes, LIVE/PAUSED badge, and a 60-second `msg/s` sparkline.
-- **View 1 — Live Messages**: Filterable live stream paired with a **Payload Inspector** showing MQTT 5.0 properties and auto-formatted `[JSON]`, `[UTF-8]`, or `[HEX]` payload views.
-- **View 2 — Clients**: Online and persisted-offline sessions showing protocol version, peer address, KeepAlive, and active subscription list.
-- **View 3 — Topic Tree**: Dynamic hierarchical topic tree with cumulative counts, `RETAINED` badges, and latest payload preview.
-
-### Keyboard Shortcuts
+## TUI Keyboard Shortcuts
 
 | Key | Action |
 |---|---|
@@ -164,6 +231,14 @@ The interactive TUI consumes `EventBus` non-blockingly so it never slows down ro
 | `mqtt-in-rust bench` | `-H/--host`, `-p/--port`, `--protocol <3.1.1\|5>`, `-c/--clients`, `-n/--messages`, `-s/--payload-size`, `-q/--qos <0\|1\|2>`, `-t/--topic-prefix`, `-u/--username`, `-P/--password`, `--tls`, `--ca-cert`, `--insecure` |
 | `mqtt-in-rust init-config` | `-o/--output <path>` |
 
+## Sister Projects (Rust Protocol Dev Tools)
+
+Part of a family of zero-config, single-binary Rust protocol tools with real-time TUI inspection:
+
+- **[`mqtt-in-rust`](https://github.com/liukun-msft/mqtt-in-rust)** *(this repo)* — Lightweight MQTT 3.1.1 & 5.0 local dev broker (TCP / TLS / WebSocket) with real-time TUI inspector, JSONL record/replay, and built-in benchmark.
+- **[`amqp-in-rust`](https://github.com/liukun-msft/amqp-in-rust)** — Lightweight AMQP 1.0 local dev broker built from scratch in Rust with flow-control & frame inspection TUI.
+- **[`pg-tap`](https://github.com/liukun-msft/pg-tap)** — PostgreSQL wire-protocol debugging proxy with real-time slow SQL, N+1 detection, and bind-parameter reconstruction TUI.
+
 ## Development & Verification
 
 ```bash
@@ -174,7 +249,7 @@ cargo test --workspace
 cargo build --release --workspace
 ```
 
-See [CHANGELOG.md](CHANGELOG.md) for the full release history (`v0.1.0` → `v1.0.0`).
+See [CHANGELOG.md](CHANGELOG.md) for the full release history (`v0.1.0` → `v1.0.1`).
 
 ## License
 

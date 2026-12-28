@@ -702,7 +702,7 @@ async fn sys_broker_metrics_published_and_isolated() {
 
     assert_eq!(
         seen.get("$SYS/broker/version").map(String::as_str),
-        Some("mqtt-in-rust 1.0.0")
+        Some(concat!("mqtt-in-rust ", env!("CARGO_PKG_VERSION")))
     );
 
     broker.stop().await;

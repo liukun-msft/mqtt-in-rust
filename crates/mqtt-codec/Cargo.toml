@@ -1,10 +1,18 @@
 [package]
-name = "mqtt-codec"
+name = "mqtt-in-rust-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure Sans-IO MQTT 3.1.1 (and future 5.0) packet codec"
+readme = "../../README.md"
+description = "Pure Sans-IO MQTT 3.1.1 and 5.0 packet codec"
+keywords = ["mqtt", "mqtt5", "sans-io", "protocol", "codec"]
+categories = ["network-programming", "encoding", "parsing"]
+
+[lib]
+name = "mqtt_codec"
+path = "src/lib.rs"
 
 [dependencies]
 bytes.workspace = true

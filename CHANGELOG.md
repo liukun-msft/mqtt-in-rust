@@ -5,6 +5,15 @@ All notable changes to `mqtt-in-rust` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-28
+
+### Fixed
+- **Broker Writer Task (`crates/broker/src/connection.rs`)**: Prevented `biased` `select!` from exiting early when `kick_tx` is dropped during a self-initiated disconnect (e.g. KeepAlive timeout), guaranteeing queued MQTT 5.0 `DISCONNECT` packets are flushed before socket shutdown.
+
+### Changed
+- **Packaging & `crates.io` Readiness**: Renamed workspace packages to `mqtt-in-rust` and `mqtt-in-rust-codec` (avoiding crates.io name collision while preserving `mqtt_broker` / `mqtt_codec` library names and the `mqtt-in-rust` binary), added `rust-version = "1.88"`, `readme`, `keywords`, `categories`, and explicit versioned dependency metadata; removed redundant `homepage` warnings.
+- **Documentation**: Enhanced `README.md` with badges, pre-built release & Cargo installation instructions, real reproducible local benchmark numbers, terminal TUI preview, reproducible VHS script (`docs/demo.tape`), and Sister Projects links.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

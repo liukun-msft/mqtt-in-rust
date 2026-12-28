@@ -1,10 +1,14 @@
 [package]
-name = "broker"
+name = "mqtt-in-rust"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Lightweight MQTT dev broker and CLI"
+readme = "../../README.md"
+description = "A clean, lightweight MQTT 3.1.1 & 5.0 dev broker with real-time TUI traffic inspector"
+keywords = ["mqtt", "mqtt5", "broker", "tui", "iot"]
+categories = ["network-programming", "command-line-utilities", "development-tools::debugging"]
 
 [lib]
 name = "mqtt_broker"
