@@ -126,7 +126,7 @@ pub async fn handle_connection<S>(
     };
 
     let (out_tx, mut out_rx) = mpsc::channel::<Packet>(config.channel_capacity);
-    let (kick_tx, mut kick_rx) = oneshot::channel::<Option<ReasonCode>>();
+    let (kick_tx, kick_rx) = oneshot::channel::<Option<ReasonCode>>();
     let (reply_tx, reply_rx) = oneshot::channel::<ConnAckPacket>();
 
     if router
@@ -190,23 +190,39 @@ pub async fn handle_connection<S>(
     let kicked_notify = Arc::new(Notify::new());
     let kicked_notify_writer = Arc::clone(&kicked_notify);
     let codec_cfg = config.codec;
+    let mut kick_rx = Some(kick_rx);
     let mut writer_handle = tokio::spawn(async move {
         let mut write_buf = BytesMut::with_capacity(4096);
         loop {
             tokio::select! {
                 biased;
-                kick_res = &mut kick_rx => {
-                    if let Ok(Some(reason_code)) = kick_res
-                        && version == ProtocolVersion::V50
-                    {
-                        let disc = Packet::Disconnect(DisconnectPacket {
-                            reason_code,
-                            properties: Properties::default(),
-                        });
-                        let _ = write_single_packet(&mut writer, &disc, version, &codec_cfg).await;
+                kick_res = async {
+                    match kick_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
                     }
-                    kicked_notify_writer.notify_one();
-                    break;
+                } => {
+                    match kick_res {
+                        Ok(maybe_reason) => {
+                            if let Some(reason_code) = maybe_reason
+                                && version == ProtocolVersion::V50
+                            {
+                                let disc = Packet::Disconnect(DisconnectPacket {
+                                    reason_code,
+                                    properties: Properties::default(),
+                                });
+                                let _ = write_single_packet(&mut writer, &disc, version, &codec_cfg).await;
+                                let _ = writer.flush().await;
+                            }
+                            kicked_notify_writer.notify_one();
+                            break;
+                        }
+                        Err(_) => {
+                            // Router dropped kick_tx while cleaning up a self-initiated disconnect;
+                            // continue draining any queued packets (such as DISCONNECT) from out_rx.
+                            kick_rx = None;
+                        }
+                    }
                 }
                 maybe_pkt = out_rx.recv() => {
                     let Some(pkt) = maybe_pkt else {
@@ -225,6 +241,9 @@ pub async fn handle_connection<S>(
                         }
                     }
                     if writer.write_all(&write_buf).await.is_err() {
+                        break;
+                    }
+                    if writer.flush().await.is_err() {
                         break;
                     }
                 }
