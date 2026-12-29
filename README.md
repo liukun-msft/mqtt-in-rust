@@ -9,34 +9,9 @@ A clean, lightweight **MQTT 3.1.1 & 5.0** dev broker built from scratch in Rust 
 
 Designed as a **zero-config, ~6.4 MiB single binary** for local IoT development, protocol debugging, and CI integration tests — **no Docker, no Erlang VM, no config files required**.
 
-## TUI Traffic Inspector Preview
+![mqtt-in-rust TUI demo](docs/demo.gif)
 
-Launch `mqtt-in-rust serve --ws-port 8083 --tui` to inspect live traffic without adding latency to message routing (reproducible VHS recording script in [`docs/demo.tape`](docs/demo.tape)):
-
-```text
-┌ Broker Overview ─────────────────────────────────────────┐┌ Throughput: 128 msg/s (60s) ───────┐
-│  LIVE  mqtt-in-rust v1.0.1  mqtt://127.0.0.1:1883        ││        ▁▂▃▅▆█▇▅▃▂▁▂▄▆▇█▆▄▂▁▂▃▅▆█ │
-│        ws://127.0.0.1:8083/mqtt   Uptime: 00:04:12       ││ ▁▁▂▃▄▆▇█████████████████████████ │
-│ Clients: 3 online (1 offline)  Subs: 6  Msgs: 482  54KiB │└────────────────────────────────────┘
-└──────────────────────────────────────────────────────────┘
-┌ Views ───────────────────────────────────────┐┌ Filter ────────────────────────────────────────┐
-│ [1] Messages (482) │ [2] Clients (4) │ [3] Topic Tree ││ Press '/' to filter by topic or client...      │
-└──────────────────────────────────────────────┘└────────────────────────────────────────────────┘
-┌ Live Messages (482) ─────────────────────────────┐┌ Payload Inspector ─────────────────────────┐
-│ #   Time    Client      Topic             QoS Sz ││ Topic: sensors/room1/temp                  │
-│ 482 +42.1s  edge-gw-1   sensors/room1/..  1  37B ││ Client: edge-gw-1  QoS: 1  Retain: true    │
-│ 481 +41.4s  edge-gw-2   sensors/room2/..  2  37B ││ Format: [JSON]   Size: 37 bytes            │
-│ 480 +40.9s  alert-svc   alerts/gateway    1  23B ││ MQTT5: content-type=application/json       │
-│ 479 +38.0s  edge-gw-1   sensors/room1/..  1  37B ││        unit=celsius                        │
-│                                                  ││ ────────────────────────────────────────── │
-│                                                  ││ {                                          │
-│                                                  ││   "humidity": 48,                          │
-│                                                  ││   "ok": true,                              │
-│                                                  ││   "temp": 23.5                             │
-│                                                  ││ }                                          │
-└──────────────────────────────────────────────────┘└────────────────────────────────────────────┘
- [1-3/Tab] View  [↑↓/jk] Nav  [/] Filter  [Space] Pause  [x] Hex  [s] -$SYS  [c] Clear  [?] Help  [q] Quit
-```
+*Live TUI traffic inspector (`mqtt-in-rust serve --ws-port 8083 --tui`) — reproducible via [`docs/demo.tape`](docs/demo.tape).*
 
 ## Installation
 
