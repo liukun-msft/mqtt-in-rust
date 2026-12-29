@@ -1,0 +1,62 @@
+name: Generate TUI Demo GIF
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  record:
+    name: Render docs/demo.gif with VHS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --bin mqtt-in-rust
+
+      - name: Add release binary to PATH
+        run: echo "$PWD/target/release" >> "$GITHUB_PATH"
+
+      - name: Verify mqtt-in-rust on PATH
+        run: mqtt-in-rust --version
+
+      - name: Render docs/demo.gif with VHS
+        uses: charmbracelet/vhs-action@v3
+        with:
+          path: docs/demo.tape
+          install-fonts: 'true'
+
+      - name: Inspect generated GIF
+        run: |
+          test -s docs/demo.gif
+          ls -lh docs/demo.gif
+
+      - name: Upload demo.gif artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-gif
+          path: docs/demo.gif
+
+      - name: Commit and push docs/demo.gif
+        run: |
+          git config user.name "liukun-msft"
+          git config user.email "liuku@microsoft.com"
+          git add docs/demo.gif
+          if git diff --cached --quiet; then
+            echo "docs/demo.gif unchanged; nothing to commit."
+          else
+            git commit -m "docs: generate TUI demo.gif via VHS"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
